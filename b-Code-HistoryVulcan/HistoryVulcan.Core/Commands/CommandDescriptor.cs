@@ -14,7 +14,7 @@ namespace HistoryVulcan.Core.Commands;
 /// </summary>
 public sealed class CommandDescriptor
 {
-    /// <summary>完整指令名,小写,如 "vulcan.command.help"、"vulcan.command.help"。</summary>
+    /// <summary>完整指令名,小写,如 "vulcan.command.list"、"vulcan.command.show"。</summary>
     public required string Name { get; init; }
 
     /// <summary>
@@ -32,7 +32,7 @@ public sealed class CommandDescriptor
     /// <summary>一句话说明(help 列表用)。</summary>
     public required string Summary { get; init; }
 
-    /// <summary>示例行(help 详情用),如 "vulcan.command.help name=console pos=bottom ratio=0.25"。</summary>
+    /// <summary>示例行（指令详情用），如 "vulcan.command.show name=vulcan.command.list"。</summary>
     public string? Example { get; init; }
 
     /// <summary>Provides this HistoryVulcan public contract member.</summary>
@@ -165,7 +165,7 @@ public sealed class ParameterSpec
 
     /// <summary>
     /// 允许按位置传入时的位置序号(0 起);null 表示只能 键=值。
-    /// 例:help 的 command 参数 Position=0,支持 “help vulcan.command.help”。
+    /// 例：show 的 name 参数 Position=0，支持 “vulcan.command.show vulcan.command.list”。
     /// </summary>
     public int? Position { get; init; }
 

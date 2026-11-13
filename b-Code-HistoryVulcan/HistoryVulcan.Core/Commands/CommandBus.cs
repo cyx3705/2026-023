@@ -303,7 +303,7 @@ internal sealed class CommandBus : ICommandBus
             : $"{mark}（{message.Length} 字 / {rest + 1} 行，DEBUG 级可见）";
     }
 
-    /// <summary>用法行,如 "用法: vulcan.command.help name= pos=left/right/top/bottom/tab [target=] [ratio=]"。</summary>
+    /// <summary>用法行，如 "用法: vulcan.command.show name="。</summary>
     public static string FormatUsage(CommandDescriptor d)
     {
         var parts = d.Parameters.Select(p =>

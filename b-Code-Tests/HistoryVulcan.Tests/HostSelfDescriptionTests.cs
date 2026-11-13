@@ -13,6 +13,34 @@ namespace HistoryVulcan.Tests;
 /// </summary>
 public sealed class HostSelfDescriptionTests
 {
+    // REQ-CMD-015：从注册与共享定义中删除，避免重新暴露全量长帮助。
+    [Fact]
+    public async Task RetiredHelpIsAbsentAndCatalogQueriesStillWork()
+    {
+        var registry = new CommandRegistry();
+        var log = new NullLog();
+        var bus = new CommandBus(registry, log);
+        var composition = new ServiceComposition
+        {
+            ServiceName = "test",
+            Registry = registry,
+            Bus = bus,
+            Log = log,
+            Settings = new MemorySettings(),
+        };
+        ServiceCommands.RegisterAll(registry, composition, () => { }, "HistoryVulcan.exe");
+        CommandCatalogCommands.RegisterAll(registry);
+
+        Assert.False(registry.TryGet("vulcan.command.help", out _));
+        Assert.False(BuiltinCommandDefinitions.Contains("vulcan.command.help"));
+        Assert.DoesNotContain("vulcan.command.help", BuiltinCommandDefinitions.Names);
+        Assert.Throws<ArgumentOutOfRangeException>(() => BuiltinCommandDefinitions.Bind(
+            "vulcan.command.help", _ => Task.FromResult(CommandResult.Ok())));
+        Assert.False((await bus.InvokeAsync("vulcan.command.help", "test")).Success);
+        Assert.True((await bus.InvokeAsync("vulcan.command.list", "test")).Success);
+        Assert.True((await bus.InvokeAsync("vulcan.command.show name=vulcan.command.list", "test")).Success);
+    }
+
     [Fact]
     public void HostCommandsWithParametersCarryRunnableExamples()
     {

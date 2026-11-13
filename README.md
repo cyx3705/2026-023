@@ -26,7 +26,7 @@ HistoryVulcan 是 OneHistory 的模块宿主：负责模块发现、校验、装
 | 类 | 指令 | 用途 |
 | --- | --- | --- |
 | `module` | `list` / `ready` / `install` / `reload` / `unload` / `uninstall` | 模块装卸与运行状态 |
-| `command` | `list` / `show` / `help` / `domains` | 命令目录 |
+| `command` | `list` / `show` / `domains` | 命令目录 |
 | `app` | `show` / `hide` / `get` / `set` / `focusconsole` | 生命周期壳命令（执行体转到 Aurora）与宿主设置 |
 | `svc` | `status` / `autostart` | 后台服务 |
 | `cli` | `list` / `show` | CLI 白名单 |

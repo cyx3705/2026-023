@@ -44,13 +44,6 @@ public static class BuiltinCommandDefinitions
         var definitions = new[]
         {
             new Definition(
-                "vulcan.command.help",
-                "command",
-                "列出全部指令 / 显示某指令详情与示例",
-                "vulcan.command.help vulcan.command.help",
-                [Parameter("command", "指令名;省略时列出全部指令", position: 0)],
-                Readonly: true),
-            new Definition(
                 "vulcan.app.get",
                 "app",
                 "读应用配置项;不带参数列出全部",
