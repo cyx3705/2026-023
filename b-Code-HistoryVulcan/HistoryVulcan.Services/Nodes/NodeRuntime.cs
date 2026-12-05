@@ -142,24 +142,30 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         }
     }
 
-    internal async Task SynchronizeAsync(CancellationToken cancellation = default)
-    {
-        foreach (var peer in _peers.Values.Where(item => item.Connection?.Connected == true))
-            await SynchronizeAsync(peer, cancellation).ConfigureAwait(false);
-    }
+    internal Task SynchronizeAsync(CancellationToken cancellation = default)
+        => Task.WhenAll(_peers.Values.Where(peer => peer.Connection?.Connected == true)
+            .Select(peer => SynchronizeAsync(peer, cancellation)));
 
-    internal Task SynchronizeAsync(string peerId, CancellationToken cancellation)
-        => SynchronizeAsync(FindPeer(peerId)!, cancellation);
+    internal Task ExchangeSnapshotAsync(string peerId, CancellationToken cancellation)
+        => ExchangeSnapshotAsync(FindPeer(peerId)!, cancellation);
+
+    internal Task SynchronizePlacementAsync(string peerId, CancellationToken cancellation)
+        => SynchronizePlacementAsync(FindPeer(peerId)!, cancellation);
 
     private async Task SynchronizeAsync(PeerSession peer, CancellationToken cancellation)
     {
         await ExchangeSnapshotAsync(peer, cancellation).ConfigureAwait(false);
+        await SynchronizePlacementAsync(peer, cancellation).ConfigureAwait(false);
+        await ExchangeSnapshotAsync(peer, cancellation).ConfigureAwait(false);
+    }
+
+    private async Task SynchronizePlacementAsync(PeerSession peer, CancellationToken cancellation)
+    {
         if (!await peer.CatchUp.WaitAsync(0, cancellation).ConfigureAwait(false))
             return;
         try
         {
             await CatchUpPlacementAsync(peer, cancellation).ConfigureAwait(false);
-            await ExchangeSnapshotAsync(peer, cancellation).ConfigureAwait(false);
         }
         finally
         {
@@ -174,10 +180,10 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         if (peer.Ready && peer.ReceivedSnapshotRevision is { } remoteRevision)
         {
             var probe = new NodeSnapshotProbe(SnapshotRevision(local), remoteRevision);
-            if ((await peer.RequestAsync("snapshot.probe", probe, cancellation).ConfigureAwait(false)).GetBoolean())
+            if ((await peer.RequestAsync("snapshot.probe", probe, cancellation, TimeSpan.FromSeconds(8)).ConfigureAwait(false)).GetBoolean())
                 return;
         }
-        var snapshot = Decode<NodeSnapshot>(await peer.RequestAsync("snapshot", local, cancellation).ConfigureAwait(false));
+        var snapshot = Decode<NodeSnapshot>(await peer.RequestAsync("snapshot", local, cancellation, TimeSpan.FromSeconds(15)).ConfigureAwait(false));
         ApplySnapshot(peer, snapshot);
     }
 
@@ -343,6 +349,7 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
             .GroupBy(route => route.Command.Name, StringComparer.OrdinalIgnoreCase)
             .Where(group => group.Count() == 1)
             .ToDictionary(group => group.Key, group => group.Single(), StringComparer.OrdinalIgnoreCase);
+        var resumed = !peer.Ready && Volatile.Read(ref peer.Session) > 1;
         var pageChanges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in _remote.Keys)
         {
@@ -359,7 +366,11 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
             var (owner, info) = route;
             var source = "node:" + owner.Id;
             if (_remote.TryGetValue(name, out var previous) && previous.Command.InstanceId == info.InstanceId
-                && previous.Command.PackageHash == info.PackageHash && previous.Command.HostedPage == info.HostedPage) continue;
+                && previous.Command.PackageHash == info.PackageHash && previous.Command.HostedPage == info.HostedPage)
+            {
+                if (resumed && owner == peer && info.HostedPage) pageChanges.Add(info.Domain);
+                continue;
+            }
             if (_bus.Registry.TryGet(name, out _) && _bus.Registry.GetSource(name) != source)
                 continue;
             if (_bus.Registry.GetSource(name) == source)
@@ -387,7 +398,7 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         peer.Ready = true;
         if (pageChanges.Count > 0)
             _bus.Events.Publish("vulcan.node.pages.changed", "host", new { domains = pageChanges.Order(StringComparer.Ordinal).ToArray() });
-        if (inventoryChanged)
+        if (inventoryChanged || resumed)
             _bus.Events.Publish("vulcan.node.modules.changed", "host", new { nodeId = peer.Id });
     }
 

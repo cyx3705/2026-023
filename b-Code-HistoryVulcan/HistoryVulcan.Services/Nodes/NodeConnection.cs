@@ -10,6 +10,7 @@ internal sealed record NodeFrame(string Kind, string Id, string Operation, JsonE
 internal sealed class NodeConnection : IAsyncDisposable
 {
     private const int MaximumFrameBytes = 4 * 1024 * 1024;
+    private static readonly JsonSerializerOptions WireJson = new(NodeStateFile.Json) { WriteIndented = false };
     private readonly Stream _stream;
     private readonly SemaphoreSlim _writer = new(1, 1);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new();
@@ -58,9 +59,17 @@ internal sealed class NodeConnection : IAsyncDisposable
 
     private async Task SendAsync(NodeFrame frame, CancellationToken cancellation)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, NodeStateFile.Json);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, WireJson);
         if (bytes.Length > MaximumFrameBytes)
-            throw new InvalidDataException("节点消息超过 4 MiB 上限。");
+        {
+            if (frame.Kind != "response")
+                throw new InvalidDataException("节点请求超过 4 MiB 上限，未发送。");
+            bytes = JsonSerializer.SerializeToUtf8Bytes(frame with
+            {
+                Payload = JsonSerializer.SerializeToElement(new { }),
+                Error = "节点已处理请求，但响应超过 4 MiB 上限，无法返回结果。",
+            }, WireJson);
+        }
         var header = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(header, bytes.Length);
         await _writer.WaitAsync(cancellation).ConfigureAwait(false);
@@ -123,7 +132,7 @@ internal sealed class NodeConnection : IAsyncDisposable
                 }
             }
         }
-        catch (Exception ex) when (ex is IOException or OperationCanceledException or JsonException or ObjectDisposedException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or JsonException or ObjectDisposedException or ArgumentException)
         {
             // Pending callers receive an explicit unknown outcome below.
         }

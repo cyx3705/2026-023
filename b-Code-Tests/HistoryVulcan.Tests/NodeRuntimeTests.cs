@@ -101,6 +101,90 @@ public sealed class NodeRuntimeTests
     }
 
     [Fact]
+    public async Task OversizedReplyFailsPromptlyWithoutInterruptingOtherCommands()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        var executions = 0;
+        await using var server = new NodeConnection(pair.RightStream, (operation, _, _) =>
+        {
+            if (operation == "large")
+            {
+                Interlocked.Increment(ref executions);
+                return Task.FromResult(JsonSerializer.SerializeToElement(new string('a', 4 * 1024 * 1024)));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(true));
+        });
+        await using var client = new NodeConnection(pair.LeftStream, (_, _, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(true)));
+        var deadline = TimeSpan.FromSeconds(3);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => client.RequestAsync("large", new { }, deadline));
+        Assert.Contains("4 MiB", error.Message);
+        Assert.Equal(1, executions);
+        Assert.True((await client.RequestAsync("next", new { }, deadline)).GetBoolean());
+        Assert.True(client.Connected && server.Connected);
+    }
+
+    [Fact]
+    public async Task NodeServiceKeepsCheckingCatalogDuringPackageSyncAndReconnects()
+    {
+        using var temp = new TemporaryDirectory();
+        var stateRoot = Path.Combine(temp.Path, "Nodes");
+        var log = new RecordingLog();
+        var bus = new CommandBus(new CommandRegistry(), log);
+        using var modules = new ModuleHost(new RuntimeModuleDiscoverySource(Path.Combine(temp.Path, "Modules")), log)
+        { EnableFileWatching = false };
+        modules.Attach(bus.Registry, bus);
+        await using var service = new NodeService(temp.Path, bus, modules);
+        var clientId = service.Identity.NodeId;
+        using var clientCertificate = NodeCertificateStore.Load(stateRoot, clientId);
+        var serverId = Guid.NewGuid().ToString("N");
+        using var serverCertificate = NodeTlsTransport.CreateCertificate(serverId);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "pending", "contextfixture", "v1.0.0");
+        var store = new PackageArtifactStore(Path.Combine(stateRoot, "Cache"));
+        var artifact = await store.ImportAsync(package);
+        NodeStateFile.Update(Path.Combine(stateRoot, "artifacts.json"), () => Array.Empty<PackageArtifact>(), _ => new[] { artifact });
+        service.Configure(new NodeOptions(clientId, "127.0.0.1", 0,
+            new NodePeer(serverId, NodeTlsTransport.Fingerprint(serverCertificate), "127.0.0.1", port)), syncPackages: true);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        service.Start();
+        var snapshot = JsonSerializer.SerializeToElement(new NodeSnapshot(serverId, clientId, [], [], []));
+        var packageCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogWhileWaiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverPeer = new NodePeer(clientId, NodeTlsTransport.Fingerprint(clientCertificate), "127.0.0.1", port);
+        async Task<Stream> AcceptAsync()
+        {
+            var tcp = await listener.AcceptTcpClientAsync(deadline.Token);
+            return await NodeTlsTransport.AcceptAsync(tcp, serverPeer, serverCertificate, deadline.Token);
+        }
+
+        await using (var server = new NodeConnection(await AcceptAsync(), async (operation, _, stopping) =>
+        {
+            if (operation == "package.has")
+            {
+                packageCheck.TrySetResult();
+                await Task.Delay(Timeout.Infinite, stopping);
+            }
+            Assert.Equal("snapshot", operation);
+            if (packageCheck.Task.IsCompleted) catalogWhileWaiting.TrySetResult();
+            return snapshot;
+        }))
+        {
+            await packageCheck.Task.WaitAsync(deadline.Token);
+            await catalogWhileWaiting.Task.WaitAsync(deadline.Token);
+            Assert.True(service.Runtime!.IsConnected(serverId));
+        }
+
+        await using var reconnected = new NodeConnection(await AcceptAsync(), (operation, _, _) => Task.FromResult(
+            operation == "package.has" ? JsonSerializer.SerializeToElement(true) : snapshot));
+        await service.EnsureConnectedAsync(serverId, deadline.Token);
+        Assert.True(service.Runtime!.IsConnected(serverId));
+    }
+
+    [Fact]
     public async Task TlsRejectsUnpairedCertificate()
     {
         using var a = NodeTlsTransport.CreateCertificate(Guid.NewGuid().ToString("N"));
@@ -182,7 +266,7 @@ public sealed class NodeRuntimeTests
         await using var a = new TestNode(Path.Combine(temp.Path, "a"), pair.A, pair.B);
         await using var b = new TestNode(Path.Combine(temp.Path, "b"), pair.B, pair.A);
         await using var link = a.Runtime.Attach(pair.LeftStream);
-        b.Runtime.Attach(pair.RightStream);
+        await using var ownerLink = b.Runtime.Attach(pair.RightStream);
         await a.Runtime.SynchronizeAsync();
         var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0", ui: true);
         var delivered = await a.Runtime.DeliverAsync(package, pair.B.NodeId, _ => true);
@@ -237,6 +321,24 @@ public sealed class NodeRuntimeTests
         Assert.False(await InvokeOverWire("contextfixture.ui.data", hostedPage: true));
         await a.Runtime.SynchronizeAsync();
         Assert.False(a.Bus.Registry.TryGet("contextfixture.ui.data", out _));
+
+        await link.DisposeAsync();
+        await ownerLink.DisposeAsync();
+        var unavailable = await a.Bus.InvokeAsync("contextfixture.ui.describe", "test");
+        Assert.False(unavailable.Success);
+        Assert.Contains("离线", unavailable.Message);
+
+        await using var resumedPair = await Pair.Connect(pair.A, pair.B);
+        await using var resumedLink = a.Runtime.Attach(resumedPair.LeftStream);
+        await using var resumedOwnerLink = b.Runtime.Attach(resumedPair.RightStream);
+        var resumed = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resumedSubscription = a.Bus.Events.Subscribe(
+            "vulcan.node.pages.changed", "resumed-test", evt => resumed.TrySetResult(evt.Payload));
+        await a.Runtime.SynchronizeAsync();
+        var resumedNotice = await resumed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("contextfixture", Assert.Single(resumedNotice.GetProperty("domains").EnumerateArray()).GetString());
+        Assert.True((await a.Bus.InvokeAsync("contextfixture.ui.describe", "test")).Success);
+        Assert.Equal(installation.InstanceId, Assert.Single(b.Modules.Modules).InstanceId);
     }
 
     [Fact]

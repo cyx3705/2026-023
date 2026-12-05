@@ -296,14 +296,7 @@ internal sealed class NodeService : IAsyncDisposable
                     }
                     await using var authenticated = stream;
                     await using var connection = Runtime!.Attach(options.Peer.NodeId, authenticated);
-                    await Runtime.SynchronizeAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
-                    Runtime.SetError(options.Peer.NodeId, null);
-                    while (connection.Connected && !stop.IsCancellationRequested)
-                    {
-                        await Runtime.SynchronizePackagesAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
-                        await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
-                        await Runtime.SynchronizeAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
-                    }
+                    await RunSessionAsync(options.Peer.NodeId, connection, stop).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (!stop.IsCancellationRequested)
                 {
@@ -321,6 +314,54 @@ internal sealed class NodeService : IAsyncDisposable
             Runtime!.SetError(options.Peer.NodeId, error);
         }
         finally { listener?.Stop(); }
+    }
+
+    private async Task RunSessionAsync(string peerId, NodeConnection connection, CancellationToken stop)
+    {
+        var runtime = Runtime!;
+        await runtime.ExchangeSnapshotAsync(peerId, stop).ConfigureAwait(false);
+        runtime.SetError(peerId, null);
+        using var session = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        var maintenance = MaintainPlacementAndPackagesAsync(peerId, connection, session.Token);
+        try
+        {
+            while (connection.Connected && !stop.IsCancellationRequested)
+            {
+                var delay = Task.Delay(TimeSpan.FromSeconds(3), session.Token);
+                if (await Task.WhenAny(connection.Completion, delay, maintenance).ConfigureAwait(false) != delay)
+                    break;
+                stop.ThrowIfCancellationRequested();
+                await runtime.ExchangeSnapshotAsync(peerId, stop).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            session.Cancel();
+            try { await maintenance.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (session.IsCancellationRequested) { }
+        }
+    }
+
+    private async Task MaintainPlacementAndPackagesAsync(string peerId, NodeConnection connection, CancellationToken stop)
+    {
+        string? lastFailure = null;
+        while (connection.Connected && !stop.IsCancellationRequested)
+        {
+            try
+            {
+                await Runtime!.SynchronizePlacementAsync(peerId, stop).ConfigureAwait(false);
+                await Runtime.SynchronizePackagesAsync(peerId, stop).ConfigureAwait(false);
+                lastFailure = null;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                if (!connection.Connected || stop.IsCancellationRequested) return;
+                if (lastFailure != ex.Message)
+                    _bus.Log.Warn("node", $"{peerId} 节点包或装载同步待重试：{ex.Message}");
+                lastFailure = ex.Message;
+            }
+            await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
+        }
     }
 
     public async ValueTask DisposeAsync()
