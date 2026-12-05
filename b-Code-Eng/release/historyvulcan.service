@@ -1,0 +1,26 @@
+[Unit]
+Description=HistoryVulcan headless host
+
+[Service]
+Type=simple
+User=historyvulcan
+Group=historyvulcan
+StateDirectory=historyvulcan
+StateDirectoryMode=0700
+RuntimeDirectory=historyvulcan
+RuntimeDirectoryMode=0700
+WorkingDirectory=/var/lib/historyvulcan
+Environment=HISTORYVULCAN_LAB_ROOT=/var/lib/historyvulcan
+Environment=TMPDIR=/run/historyvulcan
+ExecStart=/opt/historyvulcan/HistoryVulcan --service
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -143,6 +143,20 @@ internal sealed partial class ModuleHost : IDisposable
         }
     }
 
+    internal CommandResult RetireIfCurrent(ModuleMeta observed, Func<bool> shouldRetire)
+    {
+        lock (_reloadLock)
+        {
+            var current = _current.Modules.FirstOrDefault(module =>
+                module.ModuleName.Equals(observed.ModuleName, StringComparison.OrdinalIgnoreCase));
+            if (current == null || current.InstanceId != observed.InstanceId || !shouldRetire())
+                return CommandResult.Ok("模块已变化或仍有装载资格。");
+            if (!CanRetire(current.ModuleName))
+                return CommandResult.Fail("模块实例不能安全撤下，节点已禁止其总线执行；归属不迁移。需要另行安排宿主维护。");
+            return Unload(current.ModuleName);
+        }
+    }
+
     private CommandResult UnloadFromSnapshot(string name)
     {
         var snap = _current;

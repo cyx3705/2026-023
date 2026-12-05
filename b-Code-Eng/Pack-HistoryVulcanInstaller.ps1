@@ -132,7 +132,7 @@ Delivered under ``z-Publish/installer/``.
 ## Requirements
 
 - Windows 10/11 x64
-- .NET 8 Desktop Runtime (framework-dependent host)
+- .NET 8 Runtime (framework-dependent host)
 
 ## Install
 

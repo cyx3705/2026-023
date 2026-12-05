@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using HistoryVulcan.Core.Logging;
 
 namespace HistoryVulcan.ServiceHost;
@@ -18,7 +19,9 @@ internal static class ServiceHost
         IReadOnlyList<string>? serviceArguments = null)
     {
         ArgumentNullException.ThrowIfNull(composition);
-        var mutexName = $"Local\\{Sanitize(composition.ServiceName)}.{RuntimePipeProtocol.IsolationKey}.ServiceHost";
+        var mutexName = $"{Sanitize(composition.ServiceName)}.{RuntimePipeProtocol.IsolationKey}.ServiceHost";
+        if (OperatingSystem.IsWindows())
+            mutexName = @"Local\" + mutexName;
         using var mutex = new Mutex(initiallyOwned: false, mutexName);
         if (!WaitForSingleInstance(mutex, RestartMutexWait))
             return 2;
@@ -39,6 +42,13 @@ internal static class ServiceHost
         // 服务指令已在 Build 时注册（4.5.0），这里只把「停机」这件唯一做不到的事接上。
         // 排到循环上再关：命令处理器跑在线程池上，同步关停会让循环在响应写回之前就排空退出。
         composition.RequestStop = () => loop.Post(() => loop.Shutdown());
+        using var terminateSignal = OperatingSystem.IsLinux()
+            ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                composition.RequestStop();
+            })
+            : null;
 
         // Complete initial module discovery before exposing the runtime CLI.
         try

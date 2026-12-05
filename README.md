@@ -69,6 +69,18 @@ dotnet test .\b-Code-Tests\HistoryVulcan.Tests\HistoryVulcan.Tests.csproj -c Rel
 根 `HistoryVulcan.sln` 是唯一解决方案，SDK 由 `global.json` 固定。其余门禁命令见 [验证合同](./b-Office/current/验证合同.md)；
 推送时 [`historyvulcan-quality-gate.yml`](./.github/workflows/historyvulcan-quality-gate.yml) 在 GitHub Actions 上复验。
 
+## Ubuntu 空宿主
+
+在仓库根目录以 .NET 9 SDK 发布共用一个运行时目录的 Linux 宿主与 CLI：
+
+    dotnet publish b-Code-HistoryVulcan/App/App.csproj -c Release -p:HistoryVulcanPlatform=Linux --self-contained true -p:RestoreLockedMode=true -o artifacts/linux-x64
+    dotnet publish b-Code-HistoryVulcan/Cli/HistoryVulcan.Cli.csproj -c Release -p:HistoryVulcanPlatform=Linux --self-contained true -p:RestoreLockedMode=true -o artifacts/linux-x64
+
+把产物部署到 /opt/historyvulcan，以专用的 historyvulcan 系统用户运行 b-Code-Eng/release/historyvulcan.service。
+服务的模块目录由 systemd 状态目录隔离。使用同一运行账户和环境变量验证运行时握手：
+
+    runuser -u historyvulcan -- env HISTORYVULCAN_LAB_ROOT=/var/lib/historyvulcan TMPDIR=/run/historyvulcan /opt/historyvulcan/HistoryVulcan.Cli --runtime vulcan.module.ready
+
 ## 开发与发布
 
 宿主只走 `vulcan.release.cycle`，**禁止**走模块的 `vulcan.dev.start/submit/finish`。

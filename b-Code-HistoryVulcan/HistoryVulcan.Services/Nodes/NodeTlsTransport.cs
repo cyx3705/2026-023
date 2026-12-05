@@ -9,7 +9,22 @@ namespace HistoryVulcan.Services.Nodes;
 
 internal sealed record NodePeer(string NodeId, string CertificateHash, string Host, int Port);
 
-internal sealed record NodeOptions(string LogicalHostId, string ListenAddress, int ListenPort, NodePeer Peer, string? PreloadDirectory = null);
+internal sealed record NodeLink(string ListenAddress, int ListenPort, NodePeer Peer, string? Label, bool SyncPackages)
+{
+    public NodeSshEndpoint? Ssh { get; init; }
+}
+
+internal sealed record NodeOptions(string LogicalHostId, string ListenAddress, int ListenPort, NodePeer Peer, string? PreloadDirectory = null)
+{
+    public string? Label { get; init; }
+    public bool SyncPackages { get; init; } = true;
+    public NodeSshEndpoint? Ssh { get; init; }
+    public NodeLink[] AdditionalLinks { get; init; } = [];
+    public string[] Members { get; init; } = [];
+
+    internal NodeLink PrimaryLink() => new(ListenAddress, ListenPort, Peer, Label, SyncPackages) { Ssh = Ssh };
+    internal IEnumerable<NodeLink> Links() => AdditionalLinks.Prepend(PrimaryLink());
+}
 
 /// <summary>TLS 1.2/1.3 direct transport with explicit mutual certificate pinning.</summary>
 internal static class NodeTlsTransport
@@ -49,7 +64,21 @@ internal static class NodeTlsTransport
         try
         {
             await client.ConnectAsync(peer.Host, peer.Port, cancellation).ConfigureAwait(false);
-            var stream = Secure(client.GetStream(), peer);
+            return await ConnectAsync(client.GetStream(), peer, certificate, cancellation).ConfigureAwait(false);
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    internal static async Task<SslStream> ConnectAsync(Stream transport, NodePeer peer, X509Certificate2 certificate, CancellationToken cancellation)
+    {
+        var stream = Secure(transport, peer);
+        try
+        {
+            ValidatePeer(peer);
             await stream.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
             {
                 TargetHost = peer.NodeId,
@@ -60,7 +89,7 @@ internal static class NodeTlsTransport
         }
         catch
         {
-            client.Dispose();
+            await stream.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }

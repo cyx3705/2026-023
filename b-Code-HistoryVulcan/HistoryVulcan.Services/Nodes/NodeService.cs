@@ -7,20 +7,26 @@ using HistoryVulcan.Services.Modules;
 
 namespace HistoryVulcan.Services.Nodes;
 
-/// <summary>Owns a single authenticated two-node session. Offline compositions never start networking.</summary>
+/// <summary>Owns independently reconnecting, mutually authenticated node links.</summary>
 internal sealed class NodeService : IAsyncDisposable
 {
     private readonly string _root;
     private readonly CommandBus _bus;
     private readonly ModuleHost _modules;
     private readonly CancellationTokenSource _stop = new();
-    private Task? _loop;
+    private readonly object _gate = new();
+    private sealed record LinkWorker(CancellationTokenSource Stop, Task Completion);
+    private readonly Dictionary<string, LinkWorker> _links = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, NodeLink> _configured = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _connectionChange = new(1, 1);
+    private readonly SemaphoreSlim _pairing = new(1, 1);
     private X509Certificate2? _certificate;
     internal NodeRuntime? Runtime { get; private set; }
     internal NodeIdentity Identity { get; private set; }
-    internal string? LastError { get; private set; }
+    internal string? LastError => Runtime?.LastError;
     internal bool Running { get; private set; }
     private string OptionsPath => Path.Combine(_root, "options.json");
+    private string PausedPath => Path.Combine(_root, "paused-peers.json");
 
     internal NodeService(string dataRoot, CommandBus bus, ModuleHost modules)
     {
@@ -36,52 +42,226 @@ internal sealed class NodeService : IAsyncDisposable
         return new { Identity.NodeId, Identity.LogicalHostId, certificateHash = NodeTlsTransport.Fingerprint(_certificate) };
     }
 
-    internal void Configure(NodeOptions options)
+    internal void Configure(NodeOptions options, bool? syncPackages = null, bool adoptLocal = false)
     {
-        if (Runtime != null) throw new InvalidOperationException("节点会话已配置运行，修改配对需另行安排维护。");
         NodeIdentity.ValidateId(options.LogicalHostId);
-        NodeIdentity.ValidateId(options.Peer.NodeId);
-        PackageArtifactStore.ValidateHash(options.Peer.CertificateHash);
-        if (options.Peer.NodeId == Identity.NodeId || !IPAddress.TryParse(options.ListenAddress, out _)
-            || options.ListenPort is < 0 or > 65535 || options.Peer.Port is < 1 or > 65535)
-            throw new InvalidDataException("配对地址或节点身份无效。");
-        if (_modules.Modules.Count > 0)
-            throw new InvalidOperationException("配对前需迁移既有模块并声明前端角色；当前节点仍有已装载模块，未自动分配归属。");
-        var ownership = new ModuleOwnershipLedger(_root);
-        if (ownership.Read().Length > 0 && Identity.LogicalHostId != options.LogicalHostId)
-            throw new InvalidOperationException("已有归属历史，不能更换逻辑宿主。");
-        Identity = Identity with { LogicalHostId = options.LogicalHostId };
-        NodeStateFile.Update(Path.Combine(_root, "identity.json"), () => Identity, _ => Identity);
-        NodeStateFile.Update(OptionsPath, () => options, _ => options);
-        if (Running) StartRuntime();
+        var link = options.PrimaryLink();
+        ValidateLink(link);
+        foreach (var id in options.Members) NodeIdentity.ValidateId(id);
+        lock (_gate)
+        {
+            var existing = File.Exists(OptionsPath);
+            if (!existing)
+            {
+                if (!adoptLocal && _modules.Modules.Count > 0)
+                    throw new InvalidOperationException("首次配对前需为已装载模块分配归属。");
+                var ownership = new ModuleOwnershipLedger(_root);
+                if (ownership.Read().Length > 0 && Identity.LogicalHostId != options.LogicalHostId)
+                    throw new InvalidOperationException("已有归属历史，不能更换逻辑宿主。");
+                Identity = Identity with { LogicalHostId = options.LogicalHostId };
+                options = options with { SyncPackages = syncPackages ?? options.SyncPackages };
+                ValidateOptions(options);
+                if (adoptLocal)
+                {
+                    var modules = _modules.Modules.Where(module => module.Attached).ToArray();
+                    foreach (var module in modules)
+                    {
+                        var state = ownership.State(module.ModuleName);
+                        if (state.Heads.Length == 0)
+                            ownership.Decide(module.ModuleName, Identity.NodeId, Identity.NodeId, [], "ssh-adopt-local");
+                        else if (state.Conflict || state.OwnerNodeId != Identity.NodeId)
+                            throw new InvalidOperationException("本机模块的装载与已有归属不一致。");
+                    }
+                }
+                NodeStateFile.Update(Path.Combine(_root, "identity.json"), () => Identity, _ => Identity);
+            }
+            var saved = NodeStateFile.Update(OptionsPath, () => options, current =>
+            {
+                if (current.LogicalHostId != options.LogicalHostId)
+                    throw new InvalidOperationException("追加配对必须使用现有逻辑宿主。");
+                if (existing && options.PreloadDirectory != null && options.PreloadDirectory != current.PreloadDirectory)
+                    throw new InvalidOperationException("追加配对不能变更预装载目录。");
+                var match = current.Links().SingleOrDefault(item => item.Peer.NodeId == link.Peer.NodeId);
+                if (match != null && (match.Peer != link.Peer || match.Ssh != link.Ssh || match.ListenAddress != link.ListenAddress
+                    || match.ListenPort != link.ListenPort || (syncPackages.HasValue && match.SyncPackages != syncPackages)))
+                    throw new InvalidOperationException("该节点已经登记；端点或证书变更须另行安排维护。");
+                var updated = current with
+                {
+                    AdditionalLinks = match == null
+                        ? [.. current.AdditionalLinks, link with { SyncPackages = syncPackages ?? false }]
+                        : current.AdditionalLinks,
+                    Members = current.Members.Concat(options.Members).Distinct(StringComparer.Ordinal).ToArray(),
+                };
+                ValidateOptions(updated);
+                return updated;
+            });
+            if (Running) StartRuntime(saved);
+        }
     }
 
     internal void Start()
     {
-        Running = true;
-        StartRuntime();
+        lock (_gate)
+        {
+            Running = true;
+            if (File.Exists(OptionsPath))
+                StartRuntime(NodeStateFile.Read<NodeOptions>(OptionsPath, () => throw new InvalidDataException("未配置配对。")));
+        }
     }
 
-    private void StartRuntime()
+    private void ValidateLink(NodeLink link)
     {
-        if (Runtime != null || !File.Exists(OptionsPath)) return;
-        var options = NodeStateFile.Read<NodeOptions>(OptionsPath, () => throw new InvalidDataException("未配置配对。"));
+        NodeIdentity.ValidateId(link.Peer.NodeId);
+        PackageArtifactStore.ValidateHash(link.Peer.CertificateHash);
+        if (link.Peer.NodeId == Identity.NodeId || !IPAddress.TryParse(link.ListenAddress, out _)
+            || link.ListenPort is < 0 or > 65535 || link.Peer.Port is < 1 or > 65535 || string.IsNullOrWhiteSpace(link.Peer.Host)
+            || link.Label is { Length: > 80 })
+            throw new InvalidDataException("配对地址、标签或节点身份无效。");
+        link.Ssh?.Validate();
+    }
+
+    private void ValidateOptions(NodeOptions options)
+    {
+        var links = options.Links().ToArray();
+        if (links.Length > 32 || options.Members.Length > 64)
+            throw new InvalidDataException("配对节点超出容量。");
+        foreach (var link in links) ValidateLink(link);
+        if (links.Select(link => link.Peer.NodeId).Distinct(StringComparer.Ordinal).Count() != links.Length)
+            throw new InvalidDataException("配对节点身份重复。");
+        var listeners = links.Where(link => link.ListenPort > 0);
+        if (listeners.GroupBy(link => link.ListenPort).Any(group => group.Count() > 1))
+            throw new InvalidDataException("每个监听节点必须使用不同的本机端口。");
+        foreach (var id in options.Members) NodeIdentity.ValidateId(id);
+    }
+
+    private void StartRuntime(NodeOptions options)
+    {
+        ValidateOptions(options);
         if (options.LogicalHostId != Identity.LogicalHostId) throw new InvalidDataException("节点配置与逻辑身份不一致。");
         _certificate ??= NodeCertificateStore.Load(_root, Identity.NodeId);
-        Runtime = new NodeRuntime(_bus, _modules, Identity, options.Peer.NodeId, _root, Path.Combine(_root, "Cache"));
-        if (!string.IsNullOrWhiteSpace(options.PreloadDirectory))
+        if (Runtime == null)
         {
-            var path = Path.GetFullPath(options.PreloadDirectory);
-            var modulesPath = Path.GetFullPath(_modules.ModulesDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if ((path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar).StartsWith(modulesPath, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("预装载区不能位于 Modules 发现目录内。");
-            Runtime.PreloadStore = new PackageArtifactStore(path);
+            PackageArtifactStore? preload = null;
+            if (!string.IsNullOrWhiteSpace(options.PreloadDirectory))
+            {
+                var path = Path.GetFullPath(options.PreloadDirectory);
+                var modulesPath = Path.GetFullPath(_modules.ModulesDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                if ((path.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar).StartsWith(modulesPath, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("预装载区不能位于 Modules 发现目录内。");
+                preload = new PackageArtifactStore(path);
+            }
+            Runtime = new NodeRuntime(_bus, _modules, Identity, Array.Empty<string>(), _root, Path.Combine(_root, "Cache"));
+            Runtime.PreloadStore = preload;
         }
-        using (ExecutionContext.SuppressFlow())
-            _loop = Task.Run(() => RunAsync(options));
+        var links = options.Links().ToArray();
+        foreach (var id in options.Members.Concat(links.Select(link => link.Peer.NodeId))) Runtime.AddMember(id);
+        var newLinks = links.Where(link => !_configured.ContainsKey(link.Peer.NodeId)).ToArray();
+        foreach (var link in newLinks)
+        {
+            _configured.Add(link.Peer.NodeId, link);
+            Runtime.AddPeer(link.Peer.NodeId, link.Label, link.SyncPackages);
+        }
+        if (newLinks.Length == 0) return;
+        var paused = NodeStateFile.Read(PausedPath, () => Array.Empty<string>());
+        foreach (var link in newLinks)
+        {
+            var enabled = !paused.Contains(link.Peer.NodeId, StringComparer.Ordinal);
+            Runtime.SetEnabled(link.Peer.NodeId, enabled);
+            if (enabled) StartLink(link);
+        }
     }
 
-    private async Task RunAsync(NodeOptions options)
+    private void StartLink(NodeLink link)
+    {
+        var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        using (ExecutionContext.SuppressFlow())
+            _links.Add(link.Peer.NodeId, new LinkWorker(stop, Task.Run(() => RunAsync(link, stop.Token))));
+    }
+
+    internal async Task SetConnectionAsync(string nodeId, bool enabled, CancellationToken cancellation)
+    {
+        await _connectionChange.WaitAsync(cancellation).ConfigureAwait(false);
+        try
+        {
+            LinkWorker? previous = null;
+            lock (_gate)
+            {
+                if (!Running || Runtime == null || !_configured.TryGetValue(nodeId, out var link))
+                    throw new InvalidOperationException("对端节点尚未登记。");
+                NodeStateFile.Update(PausedPath, () => Array.Empty<string>(), items => enabled
+                    ? items.Where(id => id != nodeId).ToArray()
+                    : items.Append(nodeId).Distinct(StringComparer.Ordinal).ToArray());
+                Runtime.SetEnabled(nodeId, enabled);
+                if (enabled && _links.TryGetValue(nodeId, out var completed) && completed.Completion.IsCompleted)
+                {
+                    _links.Remove(nodeId);
+                    completed.Stop.Dispose();
+                }
+                if (enabled && !_links.ContainsKey(nodeId)) StartLink(link);
+                if (!enabled && _links.Remove(nodeId, out previous)) previous.Stop.Cancel();
+            }
+            if (previous != null)
+            {
+                await previous.Completion.ConfigureAwait(false);
+                previous.Stop.Dispose();
+            }
+        }
+        finally { _connectionChange.Release(); }
+    }
+
+    internal async Task EnsureConnectedAsync(string nodeId, CancellationToken cancellation)
+    {
+        if (nodeId == "local" || nodeId == Identity.NodeId || Runtime?.IsConnected(nodeId) == true) return;
+        await SetConnectionAsync(nodeId, true, cancellation).ConfigureAwait(false);
+        var until = Environment.TickCount64 + 18000;
+        while (Environment.TickCount64 < until)
+        {
+            if (Runtime?.IsConnected(nodeId) == true) return;
+            await Task.Delay(250, cancellation).ConfigureAwait(false);
+        }
+        throw new InvalidOperationException("目标设备尚未连通，请检查设备是否在线及配对设置。");
+    }
+
+    internal async Task<string> PairSshAsync(NodeSshEndpoint endpoint, string? label, CancellationToken cancellation)
+    {
+        await _pairing.WaitAsync(cancellation).ConfigureAwait(false);
+        try
+        {
+            if (!Running) throw new InvalidOperationException("SSH 配对须由正在运行的宿主发起。");
+            var remote = await NodeSsh.IdentityAsync(endpoint, cancellation).ConfigureAwait(false);
+            var local = Identity;
+            if (remote.NodeId == local.NodeId)
+                throw new InvalidOperationException("SSH 已指向当前 Vulcan 节点。");
+            if (remote.LogicalHostId != remote.NodeId && remote.LogicalHostId != local.LogicalHostId)
+                throw new InvalidOperationException("目标节点已属于其他逻辑宿主。");
+            NodeLink? existing;
+            lock (_gate) _configured.TryGetValue(remote.NodeId, out existing);
+            if (existing != null)
+            {
+                if (!remote.CertificateHash.Equals(existing.Peer.CertificateHash, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("目标节点证书已变化，请核对原配对。");
+            }
+            else
+            {
+                var options = new NodeOptions(local.LogicalHostId, "127.0.0.1", 0,
+                    new NodePeer(remote.NodeId, remote.CertificateHash, "127.0.0.1", endpoint.Port))
+                {
+                    Ssh = endpoint,
+                    Label = string.IsNullOrWhiteSpace(label) ? endpoint.Alias : label,
+                };
+                ValidateLink(options.PrimaryLink());
+                var certificate = _certificate ??= NodeCertificateStore.Load(_root, local.NodeId);
+                await NodeSsh.ConfigureAsync(endpoint, local, NodeTlsTransport.Fingerprint(certificate),
+                    Runtime?.MemberIds ?? [], cancellation).ConfigureAwait(false);
+                Configure(options, syncPackages: false, adoptLocal: true);
+            }
+            await EnsureConnectedAsync(remote.NodeId, cancellation).ConfigureAwait(false);
+            return remote.NodeId;
+        }
+        finally { _pairing.Release(); }
+    }
+
+    private async Task RunAsync(NodeLink options, CancellationToken stop)
     {
         TcpListener? listener = null;
         try
@@ -91,50 +271,69 @@ internal sealed class NodeService : IAsyncDisposable
                 listener = new TcpListener(IPAddress.Parse(options.ListenAddress), options.ListenPort);
                 listener.Start(4);
             }
-            while (!_stop.IsCancellationRequested)
+            while (!stop.IsCancellationRequested)
             {
                 try
                 {
-                    using var handshake = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                    using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stop);
                     System.Net.Security.SslStream stream;
                     if (listener != null)
                     {
-                        var client = await listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false);
+                        var client = await listener.AcceptTcpClientAsync(stop).ConfigureAwait(false);
                         handshake.CancelAfter(TimeSpan.FromSeconds(10));
                         stream = await NodeTlsTransport.AcceptAsync(client, options.Peer, _certificate!, handshake.Token).ConfigureAwait(false);
                     }
                     else
                     {
-                        handshake.CancelAfter(TimeSpan.FromSeconds(10));
-                        stream = await NodeTlsTransport.ConnectAsync(options.Peer, _certificate!, handshake.Token).ConfigureAwait(false);
+                        handshake.CancelAfter(TimeSpan.FromSeconds(14));
+                        if (options.Ssh is { } ssh)
+                        {
+                            var transport = await NodeSsh.OpenAsync(ssh, handshake.Token).ConfigureAwait(false);
+                            stream = await NodeTlsTransport.ConnectAsync(transport, options.Peer, _certificate!, handshake.Token).ConfigureAwait(false);
+                        }
+                        else
+                            stream = await NodeTlsTransport.ConnectAsync(options.Peer, _certificate!, handshake.Token).ConfigureAwait(false);
                     }
-                    await using var connection = Runtime!.Attach(stream);
-                    await Runtime.SynchronizeAsync(_stop.Token).ConfigureAwait(false);
-                    LastError = null;
-                    while (connection.Connected && !_stop.IsCancellationRequested)
+                    await using var authenticated = stream;
+                    await using var connection = Runtime!.Attach(options.Peer.NodeId, authenticated);
+                    await Runtime.SynchronizeAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
+                    Runtime.SetError(options.Peer.NodeId, null);
+                    while (connection.Connected && !stop.IsCancellationRequested)
                     {
-                        await Runtime.SynchronizePackagesAsync(_stop.Token).ConfigureAwait(false);
-                        await Task.Delay(TimeSpan.FromSeconds(3), _stop.Token).ConfigureAwait(false);
-                        await Runtime.SynchronizeAsync(_stop.Token).ConfigureAwait(false);
+                        await Runtime.SynchronizePackagesAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
+                        await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
+                        await Runtime.SynchronizeAsync(options.Peer.NodeId, stop).ConfigureAwait(false);
                     }
                 }
-                catch (Exception ex) when (!_stop.IsCancellationRequested)
+                catch (Exception ex) when (!stop.IsCancellationRequested)
                 {
-                    LastError = "节点连接或同步失败：" + ex.GetType().Name;
-                    _bus.Log.Warn("node", LastError);
-                    await Task.Delay(TimeSpan.FromSeconds(3), _stop.Token).ConfigureAwait(false);
+                    var error = "节点连接或同步失败：" + ex.GetType().Name;
+                    Runtime!.SetError(options.Peer.NodeId, error);
+                    _bus.Log.Warn("node", $"{options.Peer.NodeId} {error}");
+                    await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
                 }
             }
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { LastError = "节点监听失败：" + ex.GetType().Name; }
+        catch (Exception) when (stop.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            var error = "节点监听失败：" + ex.GetType().Name;
+            Runtime!.SetError(options.Peer.NodeId, error);
+        }
         finally { listener?.Stop(); }
     }
 
     public async ValueTask DisposeAsync()
     {
-        _stop.Cancel();
-        if (_loop != null) await _loop.ConfigureAwait(false);
+        LinkWorker[] links;
+        lock (_gate)
+        {
+            Running = false;
+            _stop.Cancel();
+            links = _links.Values.ToArray();
+        }
+        await Task.WhenAll(links.Select(link => link.Completion)).ConfigureAwait(false);
+        foreach (var link in links) link.Stop.Dispose();
         if (Runtime != null) await Runtime.DisposeAsync().ConfigureAwait(false);
         _certificate?.Dispose();
     }

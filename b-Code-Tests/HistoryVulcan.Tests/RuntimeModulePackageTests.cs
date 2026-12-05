@@ -581,7 +581,8 @@ public sealed class RuntimeModulePackageTests
         bool validAssembly = true,
         bool pinned = false,
         bool ui = false,
-        string marker = "")
+        string marker = "",
+        bool frontend = false)
     {
         var nupkg = Path.Combine(parent, directoryName + ".nupkg");
         var dll = validAssembly
@@ -595,8 +596,9 @@ public sealed class RuntimeModulePackageTests
             version,
             artifact = "ContextFixture.dll",
             ui,
+            role = frontend ? "frontend" : null,
             pinned,
-        });
+        }, new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
         var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
         {
             ["ContextFixture.dll"] = dll,

@@ -22,6 +22,7 @@
     <IsPackable>false</IsPackable>
     <DebugType>portable</DebugType>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <NuGetLockFilePath Condition="'$(HistoryVulcanPlatform)' == 'Linux'">packages.linux.lock.json</NuGetLockFilePath>
   </PropertyGroup>
 
 </Project>

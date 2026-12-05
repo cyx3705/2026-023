@@ -1,3 +1,4 @@
+using System.Runtime.Versioning;
 using Microsoft.Win32;
 
 namespace HistoryVulcan.ServiceHost;
@@ -20,6 +21,7 @@ internal interface IAutostartManager
         => SetEnabled(name, executablePath, enabled);
 }
 
+[SupportedOSPlatform("windows")]
 internal sealed class WindowsRunAutostartManager : IAutostartManager
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";

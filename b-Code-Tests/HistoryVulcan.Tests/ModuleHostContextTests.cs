@@ -513,11 +513,13 @@ namespace HistoryVulcan.Tests
 
         public const string DataVariable = "HISTORYVULCAN_CONTEXT_FIXTURE_DATA";
         public const string FailureVariable = "HISTORYVULCAN_CONTEXT_FIXTURE_FAILURE";
+        public const string FrontendVariable = "HISTORYVULCAN_CONTEXT_FIXTURE_FRONTEND";
 
         /// <summary>接入时写进 <see cref="IModuleContext.Log"/> 的一行；测试据此确认它就是总线的日志。</summary>
         public const string LogProbe = "context-log-probe";
 
         private string? _dataDirectory;
+        private IDisposable? _frontend;
 
         public void Attach(IModuleContext context)
         {
@@ -526,6 +528,8 @@ namespace HistoryVulcan.Tests
             var failure = Environment.GetEnvironmentVariable(FailureVariable);
             if (failure == "before")
                 throw new InvalidOperationException("fixture attach failed before registration");
+            if (Environment.GetEnvironmentVariable(FrontendVariable) == "1")
+                _frontend = context.RegisterFrontend(new FixtureFrontend());
             var prefix = Environment.GetEnvironmentVariable(ContextFixtureModuleInfo.NameVariable) ?? "contextfixture";
             context.RegisterCommands(registry =>
             {
@@ -605,9 +609,18 @@ namespace HistoryVulcan.Tests
 
         public void Dispose()
         {
+            _frontend?.Dispose();
             if (_dataDirectory == null)
                 return;
             File.WriteAllText(Path.Combine(_dataDirectory, DisposeMarker), "disposed");
+        }
+
+        private sealed class FixtureFrontend : IFrontend
+        {
+            public SynchronizationContext UiContext { get; } = new();
+            public bool Confirm(string prompt) => true;
+            public Task<CommandResult> ExecuteAsync(string commandName, string source, CancellationToken cancellation)
+                => Task.FromResult(CommandResult.Ok("fixture frontend"));
         }
     }
 

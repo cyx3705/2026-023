@@ -30,6 +30,29 @@ public sealed class NodeRuntimeTests
     }
 
     [Fact]
+    public void OwnershipDecisionHashesAcceptLegacyLineEndingsAndPreserveParents()
+    {
+        using var temp = new TemporaryDirectory();
+        const string node = "0123456789abcdef0123456789abcdef";
+        var first = new ModuleOwnershipLedger(Path.Combine(temp.Path, "first"));
+        var second = new ModuleOwnershipLedger(Path.Combine(temp.Path, "second"));
+        var decision = first.Decide("sample", node, node, [], "assign");
+        var serialized = JsonSerializer.Serialize(decision with { Id = "" }, NodeStateFile.Json);
+        string HashWithNewlines(string newline) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(serialized.ReplaceLineEndings(newline))));
+        Assert.Equal(HashWithNewlines("\r\n"), decision.Id);
+        var legacyLinux = decision with { Id = HashWithNewlines("\n") };
+        Assert.NotEqual(decision.Id, legacyLinux.Id);
+
+        second.Merge([legacyLinux]);
+        var next = second.Decide("sample", null, node, [legacyLinux.Id], "migrate");
+        var fresh = new ModuleOwnershipLedger(Path.Combine(temp.Path, "fresh"));
+        fresh.Merge(second.Read());
+        Assert.Equal(legacyLinux.Id, Assert.Single(next.Parents));
+        Assert.Equal(next.Id, Assert.Single(fresh.State("sample").Heads));
+    }
+
+    [Fact]
     public void ConcurrentOwnershipRemainsConflictUntilCausallyResolved()
     {
         using var temp = new TemporaryDirectory();
@@ -111,10 +134,20 @@ public sealed class NodeRuntimeTests
         Assert.Empty(a.Modules.Modules);
         Assert.True(Assert.Single(b.Modules.Modules).Attached);
         Assert.Equal(delivery.Artifact.Hash, Assert.Single(b.Modules.Modules).PackageHash);
+        var inventory = Assert.Single(a.Runtime.RemoteModules);
+        Assert.Equal(pair.B.NodeId, inventory.NodeId);
+        Assert.Equal("contextfixture", inventory.Module.Name);
+        Assert.Equal("v1.0.0", inventory.Module.Version);
         Assert.True((await a.Bus.ExecuteAsync("contextfixture.context-probe", "test")).Success);
 
         var confirmed = 0;
-        a.Bus.Confirmation = new TestConfirmation(_ => { confirmed++; return true; });
+        var callerSession = new AsyncLocal<string?>();
+        a.Bus.Confirmation = new TestConfirmation(_ =>
+        {
+            if (callerSession.Value != "originating browser") return false;
+            confirmed++;
+            return true;
+        });
         b.Bus.Registry.Register(new CommandDescriptor
         {
             Name = "contextfixture.confirm",
@@ -124,7 +157,9 @@ public sealed class NodeRuntimeTests
         }, "module:contextfixture");
         // The instance has acquired a command after installation; refresh the advertised metadata.
         await a.Runtime.SynchronizeAsync();
+        callerSession.Value = "originating browser";
         var asked = await a.Bus.InvokeAsync("contextfixture.confirm", "test").WaitAsync(TimeSpan.FromSeconds(10));
+        callerSession.Value = null;
         Assert.True(asked.Success, asked.Message);
         Assert.Equal("approved", asked.Message);
         Assert.Equal(2, confirmed);
@@ -137,6 +172,112 @@ public sealed class NodeRuntimeTests
         Assert.True((await a.Runtime.VerifyDeliveryAsync(delivery, default)).Success);
         var repeat = await a.Runtime.DeliverAsync(package, pair.B.NodeId, _ => true);
         Assert.Equal(delivery.Installation!.InstanceId, repeat.Installation!.InstanceId);
+    }
+
+    [Fact]
+    public async Task HostedPageContractsFollowTheOwnerAndKeepOtherInternalCommandsPrivate()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var a = new TestNode(Path.Combine(temp.Path, "a"), pair.A, pair.B);
+        await using var b = new TestNode(Path.Combine(temp.Path, "b"), pair.B, pair.A);
+        await using var link = a.Runtime.Attach(pair.LeftStream);
+        b.Runtime.Attach(pair.RightStream);
+        await a.Runtime.SynchronizeAsync();
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0", ui: true);
+        var delivered = await a.Runtime.DeliverAsync(package, pair.B.NodeId, _ => true);
+        Assert.True(delivered.Success, delivered.Error);
+        var installation = Assert.IsType<NodeInstallation>(delivered.Installation);
+
+        void Register(string name, bool readOnly = true)
+            => b.Bus.Registry.Register(new CommandDescriptor
+            {
+                Name = name,
+                CommandClass = "ui",
+                Summary = "test page protocol",
+                HiddenReason = "local UI",
+                Readonly = readOnly,
+                Handler = CommandDescriptor.Sync(_ => CommandResult.Ok("on owner", new { node = pair.B.NodeId })),
+            }, "module:contextfixture");
+
+        foreach (var name in new[] { "describe", "actions", "data", "private" })
+            Register("contextfixture.ui." + name);
+        Register("unrelated.ui.describe");
+
+        var changed = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var subscription = a.Bus.Events.Subscribe("vulcan.node.pages.changed", "test", evt => changed.TrySetResult(evt.Payload));
+        await a.Runtime.SynchronizeAsync();
+        var notice = await changed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("contextfixture", Assert.Single(notice.GetProperty("domains").EnumerateArray()).GetString());
+        foreach (var operation in new[] { "describe", "actions", "data" })
+        {
+            var name = "contextfixture.ui." + operation;
+            Assert.True(a.Bus.Registry.TryGet(name, out var descriptor));
+            Assert.NotNull(descriptor.HiddenReason);
+            Assert.True(descriptor.Readonly);
+            var response = await a.Bus.InvokeAsync(name, "test");
+            Assert.True(response.Success, response.Message);
+            Assert.Equal(pair.B.NodeId, Assert.IsType<JsonElement>(response.Data).GetProperty("node").GetString());
+        }
+        Assert.False(a.Bus.Registry.TryGet("contextfixture.ui.private", out _));
+        Assert.False(a.Bus.Registry.TryGet("unrelated.ui.describe", out _));
+
+        var head = Assert.Single(a.Runtime.Ownership.State("contextfixture").Heads);
+        async Task<bool> InvokeOverWire(string name, bool hostedPage)
+        {
+            var call = new NodeCommandCall(Guid.NewGuid().ToString("N"), name, installation.Module,
+                installation.InstanceId, installation.PackageHash, head, true) { HostedPage = hostedPage };
+            return (await link.RequestAsync("execute", call, TimeSpan.FromSeconds(10))).GetProperty("success").GetBoolean();
+        }
+        Assert.False(await InvokeOverWire("contextfixture.ui.describe", hostedPage: false));
+        Assert.False(await InvokeOverWire("contextfixture.ui.private", hostedPage: true));
+
+        b.Bus.Registry.Unregister("contextfixture.ui.data");
+        Register("contextfixture.ui.data", readOnly: false);
+        Assert.False(await InvokeOverWire("contextfixture.ui.data", hostedPage: true));
+        await a.Runtime.SynchronizeAsync();
+        Assert.False(a.Bus.Registry.TryGet("contextfixture.ui.data", out _));
+    }
+
+    [Fact]
+    public async Task ThreeNodesKeepPeerSessionsIndependentAndDeliverOnlyToTheSelectedNode()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var first = await Pair.Create(temp.Path);
+        var cId = new NodeIdentity(Guid.NewGuid().ToString("N"), first.A.LogicalHostId);
+        await using var second = await Pair.Connect(first.A, cId);
+        await using var a = new TestNode(Path.Combine(temp.Path, "a"), first.A, first.B);
+        await using var b = new TestNode(Path.Combine(temp.Path, "b"), first.B, first.A);
+        await using var c = new TestNode(Path.Combine(temp.Path, "c"), cId, first.A);
+        a.Runtime.Attach(first.LeftStream);
+        b.Runtime.Attach(first.RightStream);
+        await a.Runtime.SynchronizeAsync();
+
+        a.Runtime.AddPeer(cId.NodeId, "云端", syncPackages: false);
+        c.Runtime.AddMember(first.B.NodeId);
+        await using var cloud = a.Runtime.Attach(cId.NodeId, second.LeftStream);
+        c.Runtime.Attach(second.RightStream);
+        await a.Runtime.SynchronizeAsync();
+        Assert.Equal(3, a.Runtime.Devices().Count(device => device.Connected));
+        Assert.Equal("云端", a.Runtime.Devices().Single(device => device.Id == cId.NodeId).Label);
+        Assert.Empty(c.Runtime.KnownArtifacts);
+
+        await first.DisposeAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (a.Runtime.Devices().Single(device => device.Id == first.B.NodeId).Connected)
+            await Task.Delay(10, timeout.Token);
+
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0");
+        var delivered = await a.Runtime.DeliverAsync(package, cId.NodeId, _ => true, timeout.Token);
+        Assert.True(delivered.Success, delivered.Error);
+        Assert.Equal(cId.NodeId, delivered.Installation?.NodeId);
+        Assert.Contains(first.B.NodeId, delivered.PendingSync);
+        Assert.Empty(a.Modules.Modules);
+        Assert.Empty(b.Modules.Modules);
+        Assert.Empty(b.Runtime.KnownArtifacts);
+        Assert.True(Assert.Single(c.Modules.Modules).Attached);
+        Assert.True((await a.Bus.InvokeAsync("contextfixture.context-probe", "test")).Success);
+        Assert.True((await a.Runtime.VerifyDeliveryAsync(delivered, timeout.Token)).Success);
     }
 
     [Fact]
@@ -160,6 +301,174 @@ public sealed class NodeRuntimeTests
         Assert.Empty(a.Modules.Modules);
         Assert.True(Assert.Single(b.Modules.Modules).Attached);
         Assert.Equal(pair.B.NodeId, a.Runtime.Ownership.State("contextfixture").OwnerNodeId);
+    }
+
+    [Fact]
+    public async Task FrontendCapabilityUsesTheSameOwnerForInstallMigrationRoutingAndRemoval()
+    {
+        const string module = "contextfixture";
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var source = new TestNode(Path.Combine(temp.Path, "a"), pair.A, pair.B);
+        await using var target = new TestNode(Path.Combine(temp.Path, "b"), pair.B, pair.A);
+        source.Runtime.Attach(pair.LeftStream);
+        target.Runtime.Attach(pair.RightStream);
+        await source.Runtime.SynchronizeAsync();
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "frontend", module, "v1.0.0", ui: true, frontend: true);
+        var prior = Environment.GetEnvironmentVariable(ContextAwareFixture.FrontendVariable);
+        Environment.SetEnvironmentVariable(ContextAwareFixture.FrontendVariable, "1");
+        try
+        {
+            var first = await source.Runtime.DeliverAsync(package, "local", _ => true);
+            Assert.True(first.Success, first.Error);
+            Assert.Equal(pair.A.NodeId, source.Runtime.Ownership.State(module).OwnerNodeId);
+            Assert.Equal(module, source.Bus.FrontendOwner);
+            Assert.Null(target.Bus.FrontendOwner);
+            var duplicate = await source.Runtime.DeliverAsync(package, pair.B.NodeId, _ => true);
+            Assert.False(duplicate.Success);
+            Assert.Contains("迁移", duplicate.Error);
+            var originalData = Path.Combine(temp.Path, "a", "ModuleData", module, "settings.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(originalData)!);
+            File.WriteAllText(originalData, "settings");
+            var placement = await source.Runtime.PlaceAsync(module, pair.B.NodeId, default, requireConnected: true);
+            Assert.Contains("已装到所选设备", placement);
+            Assert.Empty(source.Modules.Modules);
+            Assert.Null(source.Bus.FrontendOwner);
+            Assert.Equal(module, target.Bus.FrontendOwner);
+            Assert.Equal(pair.B.NodeId, target.Runtime.Ownership.State(module).OwnerNodeId);
+            Assert.False(File.Exists(originalData));
+            Assert.Equal("settings", File.ReadAllText(Path.Combine(temp.Path, "b", "ModuleData", module, "settings.txt")));
+            Assert.False((await source.Runtime.VerifyDeliveryAsync(first, default)).Success);
+            Assert.Equal("node:" + pair.B.NodeId, source.Bus.Registry.GetSource(module + ".context-probe"));
+            Assert.True((await source.Bus.InvokeAsync(module + ".context-probe", "test")).Success);
+
+            Assert.Contains("已装到所选设备",
+                await target.Runtime.PlaceAsync(module, pair.A.NodeId, default, requireConnected: true));
+            Assert.Empty(target.Modules.Modules);
+            Assert.Equal(module, source.Bus.FrontendOwner);
+            Assert.Equal("settings", File.ReadAllText(originalData));
+            Assert.Contains("不装载", await source.Runtime.PlaceAsync(module, "none", default));
+            Assert.Empty(source.Modules.Modules);
+            Assert.Null(source.Bus.FrontendOwner);
+            Assert.Null(source.Runtime.Ownership.State(module).OwnerNodeId);
+            Assert.False((await target.Bus.InvokeAsync(module + ".context-probe", "test")).Success);
+        }
+        finally { Environment.SetEnvironmentVariable(ContextAwareFixture.FrontendVariable, prior); }
+    }
+
+    [Fact]
+    public async Task StablePeerChecksRevisionsAndResendsFullCatalogWhenEitherSideChanges()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var current = new TestNode(Path.Combine(temp.Path, "current"), pair.A, pair.B);
+        current.Runtime.Attach(pair.LeftStream);
+        var remote = new NodeSnapshot(pair.B.NodeId, pair.B.LogicalHostId, [], [], [])
+        {
+            SnapshotRevisions = true,
+            MultiNode = true,
+        };
+        static string Revision(NodeSnapshot snapshot, string lineEnding)
+        {
+            var pretty = JsonSerializer.Serialize(snapshot, NodeStateFile.Json).ReplaceLineEndings(lineEnding);
+            using var wire = JsonDocument.Parse(pretty);
+            var compact = JsonSerializer.SerializeToUtf8Bytes(wire.RootElement);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(compact));
+        }
+        Assert.Equal(Revision(remote, "\n"), Revision(remote, "\r\n"));
+        var fullSnapshots = 0;
+        var probes = 0;
+        string? accepted = null;
+        await using var peer = new NodeConnection(pair.RightStream, (operation, request, _) =>
+        {
+            if (operation == "snapshot")
+            {
+                fullSnapshots++;
+                accepted = Revision(request.Deserialize<NodeSnapshot>(NodeStateFile.Json)!, "\r\n");
+                return Task.FromResult(JsonSerializer.SerializeToElement(remote, NodeStateFile.Json));
+            }
+            Assert.Equal("snapshot.probe", operation);
+            Assert.True(request.GetRawText().Length < 250);
+            probes++;
+            var check = request.Deserialize<NodeSnapshotProbe>(NodeStateFile.Json)!;
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                check.LocalRevision == accepted && check.RemoteRevision == Revision(remote, "\n")));
+        });
+
+        await current.Runtime.SynchronizeAsync();
+        var handshakeCount = fullSnapshots;
+        var handshakeProbes = probes;
+        await current.Runtime.SynchronizeAsync();
+        Assert.Equal(handshakeCount, fullSnapshots);
+        Assert.True(probes > handshakeProbes);
+
+        var decision = current.Runtime.Ownership.Decide("sample", pair.A.NodeId, pair.A.NodeId, [], "assign");
+        await current.Runtime.SynchronizeAsync();
+        Assert.Equal(handshakeCount + 1, fullSnapshots);
+
+        remote = remote with { Ownership = [decision], HostVersion = "8.0.5" };
+        await current.Runtime.SynchronizeAsync();
+        Assert.Equal(handshakeCount + 2, fullSnapshots);
+    }
+
+    [Fact]
+    public async Task OldPeerAdvertisingAnUnownedRunningModuleCannotCauseAnotherCopyToStart()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var current = new TestNode(Path.Combine(temp.Path, "current"), pair.A, pair.B);
+        var oldCatalog = new NodeSnapshot(pair.B.NodeId, pair.B.LogicalHostId, [], [], [])
+        {
+            Modules = [new NodeModuleSummary("contextfixture", "v1.0.0", "old running instance")],
+        };
+        current.Runtime.Attach(pair.LeftStream);
+        await using var legacy = new NodeConnection(pair.RightStream, (operation, _, _) =>
+            Task.FromResult(operation == "snapshot" ? JsonSerializer.SerializeToElement(oldCatalog, NodeStateFile.Json)
+                : throw new InvalidOperationException(operation)));
+        await current.Runtime.SynchronizeAsync();
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0");
+        var delivery = await current.Runtime.DeliverAsync(package, "local", _ => true);
+        Assert.False(delivery.Success);
+        Assert.Contains("未纳入归属账本", delivery.Error);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => current.Runtime.PlaceAsync("contextfixture", "local", default));
+        Assert.Empty(current.Modules.Modules);
+        Assert.Empty(current.Runtime.Ownership.State("contextfixture").Heads);
+    }
+
+    [Fact]
+    public async Task AdoptUsesExistingLocalStateInsteadOfAnOutdatedHistoricalOwner()
+    {
+        const string module = "contextfixture";
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var current = new TestNode(Path.Combine(temp.Path, "current"), pair.A, pair.B);
+        await using var previous = new TestNode(Path.Combine(temp.Path, "previous"), pair.B, pair.A);
+        var historical = current.Runtime.Ownership.Decide(module, pair.B.NodeId, pair.B.NodeId, [], "initial-install");
+        var unowned = current.Runtime.Ownership.Decide(module, null, pair.B.NodeId, [historical.Id], "migrate");
+        current.Runtime.Attach(pair.LeftStream);
+        previous.Runtime.Attach(pair.RightStream);
+        await current.Runtime.SynchronizeAsync();
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", module, "v1.0.0");
+        Directory.CreateDirectory(current.Modules.ModulesDirectory);
+        File.Copy(package, Path.Combine(current.Modules.ModulesDirectory, module + ".nupkg"));
+        var currentData = Path.Combine(temp.Path, "current", "ModuleData", module, "settings.txt");
+        var oldData = Path.Combine(temp.Path, "previous", "ModuleData", module, "settings.txt");
+        Directory.CreateDirectory(Path.GetDirectoryName(currentData)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(oldData)!);
+        File.WriteAllText(currentData, "live");
+        File.WriteAllText(oldData, "historical");
+
+        Assert.Empty(current.Modules.Modules);
+        var owned = await current.Runtime.ChangeOwnershipAsync(module, "local", [unowned.Id],
+            "adopt", "follow-load", _ => true, default);
+        Assert.Equal(pair.A.NodeId, owned.OwnerNodeId);
+        var delivery = await current.Runtime.DeliverAsync(package, "local", _ => true);
+        Assert.True(delivery.Success, delivery.Error);
+        await current.Runtime.SynchronizeAsync();
+        Assert.True(Assert.Single(current.Modules.Modules).Attached);
+        Assert.Empty(previous.Modules.Modules);
+        Assert.Equal("live", File.ReadAllText(currentData));
+        Assert.Equal("historical", File.ReadAllText(oldData));
     }
 
     [Fact]
@@ -232,6 +541,75 @@ public sealed class NodeRuntimeTests
         Assert.Equal(pair.B.NodeId, Assert.Single(a.Runtime.Scenes()).ExecutionNodeId);
         Assert.Equal(a.Runtime.Scenes(), b.Runtime.Scenes());
         Assert.True((await a.Bus.InvokeAsync("contextfixture.context-probe", "test")).Success);
+    }
+
+    [Fact]
+    public async Task ModuleDataBeyondOneFrameRetriesAfterDisconnectAndUsesTheSameLinkAsModulePackages()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var interrupted = await Pair.Create(temp.Path);
+        await using var a = new TestNode(Path.Combine(temp.Path, "a"), interrupted.A, interrupted.B);
+        await using var b = new TestNode(Path.Combine(temp.Path, "b"), interrupted.B, interrupted.A);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var token = timeout.Token;
+        var path = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0");
+        Assert.True((await a.Runtime.DeliverAsync(path, "local", _ => true, token)).Success);
+        var source = Path.Combine(temp.Path, "a", "ModuleData", "contextfixture", "data.bin");
+        var destination = Path.Combine(temp.Path, "b", "ModuleData", "contextfixture", "data.bin");
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        var bytes = new byte[8 * 1024 * 1024];
+        new Random(415).NextBytes(bytes);
+        File.WriteAllBytes(source, bytes);
+        Assert.Contains("对端起来后同步", await a.Runtime.PlaceAsync("contextfixture", interrupted.B.NodeId, token));
+        var head = a.Runtime.Ownership.State("contextfixture").Heads.Single();
+
+        var receiving = b.Runtime.Attach(interrupted.RightStream);
+        await using (var sender = new NodeConnection(interrupted.LeftStream, (_, _, _) => Task.FromResult(
+            JsonSerializer.SerializeToElement(true))))
+        {
+            var snapshot = new NodeSnapshot(interrupted.A.NodeId, interrupted.A.LogicalHostId, a.Runtime.Ownership.Read(), [], [])
+            { MultiNode = true, SharedChunkTransfers = true };
+            await sender.RequestAsync("snapshot", snapshot, TimeSpan.FromSeconds(10), token);
+            var offer = new TransferOffer(ModuleData: new ModuleDataTransfer("contextfixture", head, bytes.Length, new string('A', 64)));
+            var started = await sender.RequestAsync("transfer.begin", offer, TimeSpan.FromSeconds(10), token);
+            var id = started.GetProperty("transferId").GetString()!;
+            await sender.RequestAsync("transfer.chunk", new TransferChunk(id, 0, bytes[..262144]), TimeSpan.FromSeconds(10), token);
+            Assert.True(File.Exists(source));
+            Assert.False(File.Exists(destination));
+        }
+        await receiving.Completion.WaitAsync(token);
+
+        await using var retry = await Pair.Connect(interrupted.A, interrupted.B);
+        a.Runtime.Attach(retry.LeftStream);
+        b.Runtime.Attach(retry.RightStream);
+        await b.Runtime.SynchronizeAsync(token);
+        await a.Runtime.SynchronizeAsync(token);
+        Assert.True(a.Runtime.Connected && b.Runtime.Connected);
+        Assert.False(File.Exists(source));
+        Assert.True(bytes.AsSpan().SequenceEqual(File.ReadAllBytes(destination)));
+        Assert.True(Assert.Single(b.Modules.Modules).Attached);
+        Assert.True((await a.Bus.InvokeAsync("contextfixture.context-probe", "test", token)).Success);
+    }
+
+    [Fact]
+    public async Task RejectedModuleDataKeepsThePeerConnectionAvailable()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var pair = await Pair.Create(temp.Path);
+        await using var a = new TestNode(Path.Combine(temp.Path, "a"), pair.A, pair.B);
+        await using var b = new TestNode(Path.Combine(temp.Path, "b"), pair.B, pair.A);
+        var path = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0");
+        Assert.True((await a.Runtime.DeliverAsync(path, "local", _ => true)).Success);
+        var file = Path.Combine(temp.Path, "a", "ModuleData", "contextfixture", "too-large");
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        using (var output = File.Create(file)) output.SetLength(32L * 1024 * 1024 + 1);
+        await a.Runtime.PlaceAsync("contextfixture", pair.B.NodeId, CancellationToken.None);
+        a.Runtime.Attach(pair.LeftStream);
+        b.Runtime.Attach(pair.RightStream);
+        await a.Runtime.SynchronizeAsync();
+        Assert.True(a.Runtime.Connected && b.Runtime.Connected);
+        Assert.True(File.Exists(file));
+        Assert.Empty(b.Modules.Modules);
     }
 
     [Fact]
@@ -398,6 +776,10 @@ public sealed class NodeRuntimeTests
             var group = Guid.NewGuid().ToString("N");
             var a = new NodeIdentity(Guid.NewGuid().ToString("N"), group);
             var b = new NodeIdentity(Guid.NewGuid().ToString("N"), group);
+            return await Connect(a, b);
+        }
+        internal static async Task<Pair> Connect(NodeIdentity a, NodeIdentity b)
+        {
             using var ca = NodeTlsTransport.CreateCertificate(a.NodeId);
             using var cb = NodeTlsTransport.CreateCertificate(b.NodeId);
             using var listener = new TcpListener(IPAddress.Loopback, 0);

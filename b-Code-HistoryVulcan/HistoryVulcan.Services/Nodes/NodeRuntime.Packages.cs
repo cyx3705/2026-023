@@ -1,11 +1,9 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using HistoryVulcan.Services.Modules;
 
 namespace HistoryVulcan.Services.Nodes;
 
 internal sealed record PackageTransferStart(PackageArtifact Artifact);
-internal sealed record PackageTransferChunk(string TransferId, long Offset, byte[] Bytes);
 internal sealed record NodeInstallCall(string CallId, PackageArtifact Artifact, string OwnershipHead);
 internal sealed record PackageDelivery(
     PackageArtifact Artifact, string Target, string[] PendingSync, bool Cached, bool Preloaded,
@@ -16,10 +14,7 @@ internal sealed record PackageDelivery(
 
 internal sealed partial class NodeRuntime
 {
-    private readonly ConcurrentDictionary<string, IncomingPackage> _incoming = new();
     private readonly SemaphoreSlim _delivery = new(1, 1);
-    private readonly ConcurrentDictionary<string, NodeInstallCall> _installApprovals = new();
-    private readonly object _transferGate = new();
     internal PackageArtifactStore? PreloadStore { get; set; }
 
     internal async Task<PackageDelivery> DeliverAsync(
@@ -30,17 +25,19 @@ internal sealed partial class NodeRuntime
         {
             var artifact = await _cache.ImportAsync(path, cancellation).ConfigureAwait(false);
             Remember(artifact);
-            ModuleNupkg.TryRead(_cache.PathFor(artifact.Hash), out var entry, out _, out _);
-            var frontend = entry.FrontendRole;
             var state = _ownership.State(artifact.Module);
             target = string.IsNullOrWhiteSpace(target) ? state.OwnerNodeId ?? _identity.NodeId : target;
             if (target == "local")
                 target = _identity.NodeId;
-            if (!frontend && state.Conflict)
+            if (state.Conflict)
                 return new PackageDelivery(artifact, target, [], true, false, null, "装载归属存在冲突，请先明确归属。");
-            if (target != "preload" && target != _identity.NodeId && target != _peerId)
+            var destination = FindPeer(target);
+            if (target != "preload" && target != _identity.NodeId && destination == null)
                 return new PackageDelivery(artifact, target, [], true, false, null, "目标节点未登记。");
-            if (!frontend && target != "preload" && state.OwnerNodeId != null && state.OwnerNodeId != target)
+            if (target != "preload" && UnownedInstanceNode(artifact.Module) is { } node)
+                return new PackageDelivery(artifact, target, [], true, false, null,
+                    $"{node} 仍在运行未纳入归属账本的 {artifact.Module}，请先统一宿主版本和运行归属。");
+            if (target != "preload" && state.OwnerNodeId != null && state.OwnerNodeId != target)
                 return new PackageDelivery(artifact, target, [], true, false, null, "更换运行节点属于迁移，不能通过发布直接修改归属。");
             var preloaded = false;
             if (PreloadStore != null)
@@ -52,43 +49,46 @@ internal sealed partial class NodeRuntime
             if (target == "preload" && !preloaded)
                 return new PackageDelivery(artifact, target, [], true, false, null, "预装载区尚未配置。");
 
-            var pending = new List<string>();
-            if (Connected)
+            // Other peers replicate this cached artifact on their own links.
+            var pending = _peers.Values.Where(peer => peer != destination && peer.SyncPackages && !peer.Artifacts.Contains(artifact))
+                .Select(peer => peer.Id).Order(StringComparer.Ordinal).ToList();
+            if (destination is { Connected: false })
+                pending.Add(destination.Id);
+            else if (destination != null)
             {
-                try { await PushPackageAsync(artifact, cancellation).ConfigureAwait(false); }
+                try { await PushPackageAsync(destination, artifact, cancellation).ConfigureAwait(false); }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException)
                 {
-                    pending.Add(_peerId);
+                    pending.Add(destination.Id);
                 }
             }
-            else if (HasPeer)
-                pending.Add(_peerId);
             if (target == "preload")
                 return new PackageDelivery(artifact, target, pending.ToArray(), true, true, null, null);
-            if (target == _peerId && pending.Count > 0)
+            if (destination != null && pending.Contains(destination.Id, StringComparer.Ordinal))
                 return new PackageDelivery(artifact, target, pending.ToArray(), true, preloaded, null, "目标节点交付未完成；未改成本机部署。");
             if (!approve($"确认将 {artifact.Module} {artifact.Version} 装载到节点 {target}？"))
                 return new PackageDelivery(artifact, target, pending.ToArray(), true, preloaded, null, "用户未批准目标安装。");
-            if (!frontend && state.Heads.Length == 0)
+            if (state.Heads.Length == 0)
             {
                 _ownership.Decide(artifact.Module, target, _identity.NodeId, [], "initial-install");
                 state = _ownership.State(artifact.Module);
             }
-            if (Connected)
-                await SynchronizeAsync(cancellation).ConfigureAwait(false);
+            if (destination is { Connected: true })
+                await ExchangeSnapshotAsync(destination, cancellation).ConfigureAwait(false);
             NodeInstallation installation;
             if (target == _identity.NodeId)
             {
-                installation = InstallLocal(artifact, frontend ? "" : state.Heads.Single());
+                installation = InstallLocal(artifact, state.Heads.Single(),
+                    requireData: _peers.Values.Any(peer => peer.Connected && peer.SharedChunkTransfers));
             }
             else
             {
                 var id = Guid.NewGuid().ToString("N");
-                var installCall = new NodeInstallCall(id, artifact, frontend ? "" : state.Heads.Single());
-                _installApprovals[id] = installCall;
+                var installCall = new NodeInstallCall(id, artifact, state.Heads.Single());
+                destination!.InstallApprovals[id] = installCall;
                 try
                 {
-                    installation = Decode<NodeInstallation>(await RequestAsync("package.install",
+                    installation = Decode<NodeInstallation>(await destination.RequestAsync("package.install",
                         installCall, cancellation).ConfigureAwait(false));
                 }
                 catch (Exception ex) when (ex is IOException or InvalidOperationException)
@@ -96,25 +96,31 @@ internal sealed partial class NodeRuntime
                     return new PackageDelivery(artifact, target, pending.ToArray(), true, preloaded, null,
                         "目标安装结果未知；可按同一制品重新核对。" + ex.Message);
                 }
-                finally { _installApprovals.TryRemove(id, out _); }
+                finally { destination.InstallApprovals.TryRemove(id, out _); }
             }
-            if (Connected)
-                await SynchronizeAsync(cancellation).ConfigureAwait(false);
+            if (destination is { Connected: true })
+                await ExchangeSnapshotAsync(destination, cancellation).ConfigureAwait(false);
             return new PackageDelivery(artifact, target, pending.ToArray(), true, preloaded, installation, installation.Error);
         }
         finally { _delivery.Release(); }
     }
 
-    private NodeInstallation InstallLocal(PackageArtifact artifact, string ownershipHead)
+    private NodeInstallation InstallLocal(PackageArtifact artifact, string ownershipHead, bool requireData = false)
     {
         var state = _ownership.State(artifact.Module);
         var cached = _cache.Inspect(artifact.Hash);
         if (cached != artifact)
             throw new InvalidDataException("交付制品元数据与缓存不一致。");
-        ModuleNupkg.TryRead(_cache.PathFor(artifact.Hash), out var entry, out _, out _);
-        if (!entry.FrontendRole && (state.Conflict || state.OwnerNodeId != _identity.NodeId || !state.Heads.Contains(ownershipHead)))
+        if (state.Conflict || state.OwnerNodeId != _identity.NodeId || !state.Heads.Contains(ownershipHead))
             return new NodeInstallation(artifact.Module, artifact.Version, artifact.Hash, _identity.NodeId,
                 "", false, false, 0, "目标归属已改变，拒绝安装。");
+        if (requireData && !Moved(artifact.Module + "\n" + ownershipHead))
+        {
+            var head = RequireHead(artifact.Module, ownershipHead, state);
+            if (head.Reason == "migrate" && DataSource(head) != null)
+                return new NodeInstallation(artifact.Module, artifact.Version, artifact.Hash, _identity.NodeId,
+                    "", false, false, 0, "模块数据尚未传完，待同步完成后装载。");
+        }
         // 迁入前对端会先撤下实例，撤下期间禁止装载。归属已经核对为本节点后，这次安装就是落点。
         _suspended.TryRemove(artifact.Module, out _);
         var current = _modules.Modules.FirstOrDefault(item => item.ModuleName == artifact.Module);
@@ -130,27 +136,27 @@ internal sealed partial class NodeRuntime
             attached ? null : result.Success ? "安装已返回，但未证实目标实例附着。" : result.Message);
     }
 
-    private async Task PushPackageAsync(PackageArtifact artifact, CancellationToken cancellation)
+    private async Task PushPackageAsync(PeerSession peer, PackageArtifact artifact, CancellationToken cancellation)
     {
-        if ((await RequestAsync("package.has", artifact, cancellation).ConfigureAwait(false)).GetBoolean()) return;
-        var transferId = (await RequestAsync("package.begin", new PackageTransferStart(artifact), cancellation)
-            .ConfigureAwait(false)).GetString()!;
+        if ((await peer.RequestAsync("package.has", artifact, cancellation).ConfigureAwait(false)).GetBoolean()) return;
         await using var stream = File.OpenRead(_cache.PathFor(artifact.Hash));
-        var buffer = new byte[256 * 1024];
-        long offset = 0;
-        int read;
-        while ((read = await stream.ReadAsync(buffer, cancellation).ConfigureAwait(false)) > 0)
+        JsonElement reply;
+        if (peer.SharedChunkTransfers)
+            reply = await SendTransferAsync(peer, new TransferOffer(Package: artifact), stream, cancellation).ConfigureAwait(false);
+        else
         {
-            await RequestAsync("package.chunk", new PackageTransferChunk(transferId, offset, buffer[..read]), cancellation)
+            var transferId = (await peer.RequestAsync("package.begin", new PackageTransferStart(artifact), cancellation)
+                .ConfigureAwait(false)).GetString() ?? throw new InvalidDataException("对端未返回模块包传输编号。");
+            await SendChunksAsync(peer, transferId, stream, "package.chunk", cancellation).ConfigureAwait(false);
+            reply = await peer.RequestAsync("package.complete", transferId, cancellation)
                 .ConfigureAwait(false);
-            offset += read;
         }
-        var received = Decode<PackageArtifact>(await RequestAsync("package.complete", transferId, cancellation).ConfigureAwait(false));
+        var received = Decode<PackageArtifact>(reply);
         if (received != artifact)
             throw new InvalidDataException("对端包接收回执与制品不一致。");
     }
 
-    private async Task<JsonElement> HandlePackageAsync(string operation, JsonElement payload, CancellationToken cancellation)
+    private async Task<JsonElement> HandlePackageAsync(PeerSession peer, string operation, JsonElement payload, CancellationToken cancellation)
     {
         switch (operation)
         {
@@ -158,98 +164,33 @@ internal sealed partial class NodeRuntime
                 var delivery = Decode<PackageDelivery>(payload);
                 if (delivery.Target != _identity.NodeId) return Encode(false);
                 var module = _modules.Modules.FirstOrDefault(item => item.ModuleName == delivery.Artifact.Module);
-                var state = _ownership.State(delivery.Artifact.Module);
-                return Encode(module is { Attached: true } && module.PackageHash == delivery.Artifact.Hash
-                    && module.InstanceId == delivery.Installation?.InstanceId
-                    && (_bus.FrontendOwner == delivery.Artifact.Module || (!state.Conflict && state.OwnerNodeId == _identity.NodeId)));
+                return Encode(OwnsModule(delivery.Artifact.Module) && module is { Attached: true }
+                    && module.PackageHash == delivery.Artifact.Hash && module.InstanceId == delivery.Installation?.InstanceId);
             case "package.has":
                 var expected = Decode<PackageArtifact>(payload);
                 return Encode(File.Exists(_cache.PathFor(expected.Hash)) && _cache.Inspect(expected.Hash) == expected);
             case "approve.install":
                 var requested = Decode<NodeInstallCall>(payload);
-                return Encode(_installApprovals.TryGetValue(requested.CallId, out var approvedCall) && approvedCall == requested);
+                return Encode(peer.InstallApprovals.TryGetValue(requested.CallId, out var approvedCall) && approvedCall == requested);
             case "package.begin":
-                var artifact = Decode<PackageTransferStart>(payload).Artifact;
-                PackageArtifactStore.ValidateHash(artifact.Hash);
-                if (artifact.Length is <= 0 or > PackageArtifactStore.MaximumPackageBytes)
-                    throw new InvalidDataException("包大小无效或并发传输过多。");
-                Directory.CreateDirectory(_cache.Root);
-                var id = Guid.NewGuid().ToString("N");
-                var temporary = Path.Combine(_cache.Root, ".transfer-" + id);
-                lock (_transferGate)
-                {
-                    foreach (var stale in _incoming.Where(item => Environment.TickCount64 - item.Value.Created > 120000).Select(item => item.Key))
-                        if (_incoming.TryRemove(stale, out var abandoned)) RemoveTransfer(abandoned);
-                    if (_incoming.Count >= 4) throw new InvalidDataException("并发传输过多。");
-                    _incoming[id] = new IncomingPackage(artifact, temporary,
-                        new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None), Environment.TickCount64);
-                }
-                return Encode(id);
+                return Encode(BeginTransfer(peer, new TransferOffer(Package: Decode<PackageTransferStart>(payload).Artifact))!);
             case "package.chunk":
-                var chunk = Decode<PackageTransferChunk>(payload);
-                if (!_incoming.TryGetValue(chunk.TransferId, out var receiving))
-                    throw new InvalidDataException("传输会话不存在。");
-                lock (receiving)
-                {
-                    if (chunk.Offset != receiving.Stream.Position || chunk.Bytes.Length > 256 * 1024
-                        || chunk.Offset + chunk.Bytes.Length > receiving.Artifact.Length)
-                        throw new InvalidDataException("包分段顺序或长度不正确。");
-                    receiving.Stream.Write(chunk.Bytes);
-                }
+                ReceiveChunk(peer, Decode<TransferChunk>(payload));
                 return Encode(new { });
             case "package.complete":
-                if (!_incoming.TryRemove(payload.GetString()!, out var incoming))
-                    throw new InvalidDataException("传输会话不存在。");
-                try
-                {
-                    // Removal makes further chunks invalid; the lock waits for an in-flight chunk.
-                    lock (incoming)
-                    {
-                        if (incoming.Stream.Length != incoming.Artifact.Length)
-                            throw new InvalidDataException("包未完整接收。");
-                        incoming.Stream.Dispose();
-                    }
-                    await using var completed = File.OpenRead(incoming.Path);
-                    var saved = await _cache.ImportAsync(completed, incoming.Artifact.Hash, cancellation).ConfigureAwait(false);
-                    if (saved != incoming.Artifact)
-                        throw new InvalidDataException("包元数据与制品记录不一致。");
-                    Remember(saved);
-                    return Encode(saved);
-                }
-                finally
-                {
-                    RemoveTransfer(incoming);
-                }
+                return await CompleteTransferAsync(peer, payload.GetString(), cancellation).ConfigureAwait(false);
             case "package.install":
                 {
                     var call = Decode<NodeInstallCall>(payload);
-                    var approved = await RequestAsync("approve.install", call, cancellation).ConfigureAwait(false);
+                    var approved = await peer.RequestAsync("approve.install", call, cancellation).ConfigureAwait(false);
                     if (!approved.GetBoolean())
                         throw new InvalidOperationException("跨节点安装未获批准。");
                     using var remoteInstall = new HistoryVulcan.Core.Commands.NodeExecutionScope(_ => false);
-                    return Encode(InstallLocal(call.Artifact, call.OwnershipHead));
+                    return Encode(InstallLocal(call.Artifact, call.OwnershipHead, requireData: peer.SharedChunkTransfers));
                 }
             default:
                 throw new InvalidOperationException("不支持的节点操作。");
         }
-    }
-
-    private sealed record IncomingPackage(PackageArtifact Artifact, string Path, FileStream Stream, long Created);
-
-    private static void RemoveTransfer(IncomingPackage transfer)
-    {
-        lock (transfer)
-        {
-            transfer.Stream.Dispose();
-            File.Delete(transfer.Path);
-        }
-    }
-
-    private void ClearTransfers()
-    {
-        lock (_transferGate)
-            foreach (var id in _incoming.Keys)
-                if (_incoming.TryRemove(id, out var transfer)) RemoveTransfer(transfer);
     }
 
     private PackageArtifact[] Artifacts() => NodeStateFile.Read(Path.Combine(_stateRoot, "artifacts.json"), () => Array.Empty<PackageArtifact>());
@@ -260,14 +201,17 @@ internal sealed partial class NodeRuntime
     internal async Task<string> RefreshDevicesAsync(CancellationToken cancellation)
     {
         var notes = new List<string>();
-        if (Connected)
+        foreach (var peer in _peers.Values)
         {
-            await SynchronizeAsync(cancellation).ConfigureAwait(false);
-            if (_peerHostVersion.Length > 0 && !string.Equals(_peerHostVersion, LocalHostVersion, StringComparison.Ordinal))
-                notes.Add($"对端宿主 {_peerHostVersion} 与本机 {LocalHostVersion} 不一致，模块按本机最新包对齐。");
+            if (!peer.Connected)
+            {
+                notes.Add($"{peer.Label}未连接。");
+                continue;
+            }
+            await SynchronizeAsync(peer, cancellation).ConfigureAwait(false);
+            if (peer.HostVersion.Length > 0 && !string.Equals(peer.HostVersion, LocalHostVersion, StringComparison.Ordinal))
+                notes.Add($"{peer.Label}宿主 {peer.HostVersion} 与本机 {LocalHostVersion} 不一致。");
         }
-        else if (HasPeer)
-            notes.Add("对端未连接。本机模块已按本机目录里的最新包核对。");
 
         if (!Directory.Exists(_modules.ModulesDirectory))
             return notes.Count == 0 ? "没有模块目录。" : string.Join("\n", notes);
@@ -285,8 +229,8 @@ internal sealed partial class NodeRuntime
             if (loaded is { Attached: true }
                 && !string.Equals(loaded.PackageHash, artifact.Hash, StringComparison.OrdinalIgnoreCase))
             {
-                if (entry.FrontendRole || (state.OwnerNodeId == _identity.NodeId && state.Heads.Length == 1))
-                    notes.Add(DescribeInstall(entry.Name, InstallLocal(artifact, entry.FrontendRole ? "" : state.Heads.Single())));
+                if (state.OwnerNodeId == _identity.NodeId && state.Heads.Length == 1)
+                    notes.Add(DescribeInstall(entry.Name, InstallLocal(artifact, state.Heads.Single())));
                 else
                 {
                     var replaced = _modules.InstallPackage(_cache.PathFor(artifact.Hash));
@@ -296,28 +240,29 @@ internal sealed partial class NodeRuntime
                 }
             }
 
-            if (!Connected)
-                continue;
-            var peerRunning = _peerRunning.TryGetValue(entry.Name, out var running) ? running : "";
-            var peerHasPackage = _peerArtifacts.Any(item =>
-                item.Module.Equals(entry.Name, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(item.Hash, artifact.Hash, StringComparison.OrdinalIgnoreCase));
-            if (peerRunning.Length > 0
-                && !string.Equals(peerRunning, artifact.Hash, StringComparison.OrdinalIgnoreCase)
-                && (entry.FrontendRole || (state.OwnerNodeId == _peerId && state.Heads.Length == 1)))
+            foreach (var peer in _peers.Values.Where(peer => peer.Connected && (peer.SyncPackages || state.OwnerNodeId == peer.Id)))
             {
-                notes.Add(await InstallOnPeerAsync(entry.Name, artifact, entry.FrontendRole ? "" : state.Heads[0], cancellation)
-                    .ConfigureAwait(false));
-            }
-            else if (!peerHasPackage)
-            {
-                try
+                var peerRunning = peer.Running.TryGetValue(entry.Name, out var running) ? running : "";
+                var peerHasPackage = peer.Artifacts.Any(item =>
+                    item.Module.Equals(entry.Name, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(item.Hash, artifact.Hash, StringComparison.OrdinalIgnoreCase));
+                if (peerRunning.Length > 0
+                    && !string.Equals(peerRunning, artifact.Hash, StringComparison.OrdinalIgnoreCase)
+                    && state.OwnerNodeId == peer.Id && state.Heads.Length == 1)
                 {
-                    await PushPackageAsync(artifact, cancellation).ConfigureAwait(false);
+                    notes.Add(await InstallOnPeerAsync(peer, entry.Name, artifact, state.Heads[0], cancellation)
+                        .ConfigureAwait(false));
                 }
-                catch (Exception ex) when (ex is IOException or InvalidOperationException)
+                else if (!peerHasPackage)
                 {
-                    notes.Add($"对端还没有 {entry.Name} 的本机包：{ex.Message}");
+                    try
+                    {
+                        await PushPackageAsync(peer, artifact, cancellation).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is IOException or InvalidOperationException)
+                    {
+                        notes.Add($"{peer.Label}还没有 {entry.Name} 的本机包：{ex.Message}");
+                    }
                 }
             }
         }
@@ -327,31 +272,31 @@ internal sealed partial class NodeRuntime
         return notes.Count == 0 ? "设备与模块已与本机最新版本一致。" : string.Join("\n", notes);
     }
 
-    internal async Task<string> PlaceAsync(string module, string target, CancellationToken cancellation)
+    internal async Task<string> PlaceAsync(string module, string target, CancellationToken cancellation, bool requireConnected = false)
     {
         if (target == "local")
             target = _identity.NodeId;
         if (target is "none" or "preload")
             target = "preload";
-        if (target != "preload" && target != _identity.NodeId && target != _peerId)
+        var destination = FindPeer(target);
+        if (target != "preload" && target != _identity.NodeId && destination == null)
             throw new InvalidOperationException("目标节点未登记。");
-        if (_bus.FrontendOwner?.Equals(module, StringComparison.OrdinalIgnoreCase) == true)
-            throw new InvalidOperationException("前端按节点定位，不在装载区改归属。");
-        if (Connected)
-            await SynchronizeAsync(cancellation).ConfigureAwait(false);
         var state = _ownership.State(module);
         var desired = target == "preload" ? null : target;
         if (state.Conflict || state.OwnerNodeId != desired)
         {
             var mode = state.Conflict ? "resolve" : state.Heads.Length == 0 ? "assign" : "migrate";
-            await ChangeOwnershipAsync(module, target, state.Heads, mode, "follow-load", _ => true, cancellation)
+            await ChangeOwnershipAsync(module, target, state.Heads, mode, "follow-load", _ => true, cancellation, requireConnected)
                 .ConfigureAwait(false);
         }
 
         if (target == "preload")
             return module + " 已改为不装载。包还在，运行实例已撤下。";
-        if (target == _peerId && !Connected)
+        if (destination is { Connected: false })
+        {
+            if (requireConnected) throw new InvalidOperationException("目标在迁移期间断开，恢复连接后可继续核对。");
             return module + " 的装载已由本次执行改到对端。对端起来后同步；若对端还装着，会卸下。";
+        }
         var file = Path.Combine(_modules.ModulesDirectory, module + ModuleNupkg.Extension);
         if (!File.Exists(file))
             return module + " 的归属已改到该设备，本机没有可交付的包。";
@@ -361,22 +306,22 @@ internal sealed partial class NodeRuntime
         return $"{module} {delivered.Artifact.Version} 已装到所选设备。";
     }
 
-    private async Task<string> InstallOnPeerAsync(string module, PackageArtifact artifact, string ownershipHead, CancellationToken cancellation)
+    private async Task<string> InstallOnPeerAsync(PeerSession peer, string module, PackageArtifact artifact, string ownershipHead, CancellationToken cancellation)
     {
         try
         {
-            await PushPackageAsync(artifact, cancellation).ConfigureAwait(false);
+            await PushPackageAsync(peer, artifact, cancellation).ConfigureAwait(false);
             var id = Guid.NewGuid().ToString("N");
             var call = new NodeInstallCall(id, artifact, ownershipHead);
-            _installApprovals[id] = call;
+            peer.InstallApprovals[id] = call;
             try
             {
-                var installation = Decode<NodeInstallation>(await RequestAsync("package.install", call, cancellation).ConfigureAwait(false));
+                var installation = Decode<NodeInstallation>(await peer.RequestAsync("package.install", call, cancellation).ConfigureAwait(false));
                 return DescribeInstall("对端 " + module, installation);
             }
             finally
             {
-                _installApprovals.TryRemove(id, out _);
+                peer.InstallApprovals.TryRemove(id, out _);
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException)
@@ -390,10 +335,12 @@ internal sealed partial class NodeRuntime
             ? $"{name} 已按本机最新包装上 {installation.Version}。"
             : $"{name} 未能按本机最新包装上：{installation.Error}";
 
-    internal async Task SynchronizePackagesAsync(CancellationToken cancellation)
+    internal async Task SynchronizePackagesAsync(string peerId, CancellationToken cancellation)
     {
+        var peer = FindPeer(peerId)!;
+        if (!peer.SyncPackages) return;
         foreach (var artifact in Artifacts())
-            if (!_peerArtifacts.Any(item => item == artifact))
-                await PushPackageAsync(artifact, cancellation).ConfigureAwait(false);
+            if (!peer.Artifacts.Any(item => item == artifact))
+                await PushPackageAsync(peer, artifact, cancellation).ConfigureAwait(false);
     }
 }

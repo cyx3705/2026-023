@@ -12,6 +12,33 @@ namespace HistoryVulcan.Tests;
 public sealed class NodeDeliveryTests
 {
     [Fact]
+    public void OwnershipSynchronizationCannotRetireAReplacementInstance()
+    {
+        using var temp = new TemporaryDirectory();
+        var log = new RecordingLog();
+        var bus = new CommandBus(new CommandRegistry(), log);
+        using var modules = new ModuleHost(new RuntimeModuleDiscoverySource(Path.Combine(temp.Path, "Modules")), log)
+        { EnableFileWatching = false, ModuleDataRoot = Path.Combine(temp.Path, "ModuleData") };
+        modules.Attach(bus.Registry, bus);
+        modules.Start();
+        var first = RuntimeModulePackageTests.CreatePackage(temp.Path, "first", "contextfixture", "v1.0.0");
+        var second = RuntimeModulePackageTests.CreatePackage(temp.Path, "second", "contextfixture", "v1.0.0", marker: "replacement");
+        var initial = modules.InstallPackage(first);
+        Assert.True(initial.Success, initial.Message);
+        var prior = Assert.Single(modules.Modules);
+        var updated = modules.InstallPackage(second);
+        Assert.True(updated.Success, updated.Message);
+        var replacement = Assert.Single(modules.Modules);
+        Assert.NotEqual(prior.InstanceId, replacement.InstanceId);
+
+        Assert.True(modules.RetireIfCurrent(prior, () => throw new InvalidOperationException("Stale instance was reconsidered")).Success);
+        Assert.True(modules.RetireIfCurrent(replacement, () => false).Success);
+        Assert.Equal(replacement.InstanceId, Assert.Single(modules.Modules).InstanceId);
+        Assert.True(modules.RetireIfCurrent(replacement, () => true).Success);
+        Assert.Empty(modules.Modules);
+    }
+
+    [Fact]
     public void CertificateIdentitySurvivesReloadWithoutUsingAUserRegistryHive()
     {
         using var temp = new TemporaryDirectory();

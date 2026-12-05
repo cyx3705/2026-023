@@ -1,5 +1,7 @@
 using System.IO.Pipes;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.Json;
 using HistoryVulcan.Core;
 using HistoryVulcan.Core.Commands;
@@ -159,9 +161,22 @@ internal static class RuntimePipeProtocol
     public static string PipeName(string appName)
         => $"HistoryVulcan.{Sanitize(appName)}.{IsolationKey}.runtime";
 
-    internal static string IsolationKey => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-        System.Text.Encoding.UTF8.GetBytes(System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value + "|"
-            + (Environment.GetEnvironmentVariable("HISTORYVULCAN_LAB_ROOT") is { } root ? Path.GetFullPath(root).TrimEnd('\\').ToUpperInvariant() : ""))))[..16];
+    internal static string IsolationKey
+    {
+        get
+        {
+            var windows = OperatingSystem.IsWindows();
+            var user = windows ? WindowsIdentity.GetCurrent().User!.Value : $"uid:{GetEffectiveUserId()}";
+            var root = Environment.GetEnvironmentVariable("HISTORYVULCAN_LAB_ROOT");
+            var scope = root is null ? "" : Path.GetFullPath(root);
+            scope = windows ? scope.TrimEnd('\\').ToUpperInvariant() : Path.TrimEndingDirectorySeparator(scope);
+            var bytes = System.Text.Encoding.UTF8.GetBytes($"{user}|{scope}");
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))[..16];
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUserId();
 
     private static string Sanitize(string value)
         => string.Concat(value.Select(character => char.IsLetterOrDigit(character) ? character : '_'));

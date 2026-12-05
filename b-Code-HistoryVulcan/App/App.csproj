@@ -7,8 +7,10 @@
       Exe 会在每次启动时闪一个控制台窗口。WinExe 只是"不附带控制台"，
       与是否有界面无关——本进程确实没有任何窗口。
     -->
-    <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <OutputType Condition="'$(HistoryVulcanPlatform)' != 'Linux'">WinExe</OutputType>
+    <OutputType Condition="'$(HistoryVulcanPlatform)' == 'Linux'">Exe</OutputType>
+    <TargetFramework Condition="'$(HistoryVulcanPlatform)' != 'Linux'">net8.0-windows</TargetFramework>
+    <TargetFramework Condition="'$(HistoryVulcanPlatform)' == 'Linux'">net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>HistoryVulcan.App</RootNamespace>
@@ -16,7 +18,8 @@
     <Product>HistoryVulcan</Product>
     <Title>HistoryVulcan</Title>
     <IsPackable>false</IsPackable>
-    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(HistoryVulcanPlatform)' != 'Linux'">win-x64</RuntimeIdentifier>
+    <RuntimeIdentifier Condition="'$(HistoryVulcanPlatform)' == 'Linux'">linux-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <StartupObject>HistoryVulcan.App.Program</StartupObject>
@@ -26,21 +29,10 @@
       16/20/24/32/40/48/64/128 为 BMP 帧，256 为 PNG 帧——GDI+ 解不了 PNG 帧，
       小尺寸留 BMP 才能被 WinForms/GDI+ 一类调用方读出来。
     -->
-    <ApplicationIcon>HistoryVulcan.ico</ApplicationIcon>
+    <ApplicationIcon Condition="'$(HistoryVulcanPlatform)' != 'Linux'">HistoryVulcan.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
-    <!--
-      DEC-008：界面回归模块形态后要在**本进程内**开窗，而 WPF 是共享框架——
-      模块无法自带 PresentationFramework，进程的 runtimeconfig 里没有
-      Microsoft.WindowsDesktop.App 就直接 FileNotFoundException。
-
-      这里只加**框架引用**，不开 UseWPF：宿主工程仍然零界面代码、零 XAML 编译、
-      没有 App.xaml，REQ-A8「宿主不引用 WPF」在源码层面继续成立。
-      变的是运行时前提——本进程从此要求机器装有 WindowsDesktop 运行时。
-      这是"界面可以住进宿主"的必要代价，取舍记在 Aurora DEC-008。
-    -->
-    <FrameworkReference Include="Microsoft.WindowsDesktop.App.WPF" />
     <ProjectReference Include="..\HistoryVulcan.Core\HistoryVulcan.Core.csproj" />
     <ProjectReference Include="..\HistoryVulcan.Services\HistoryVulcan.Services.csproj" />
     <ProjectReference Include="..\HistoryVulcan.ServiceHost\HistoryVulcan.ServiceHost.csproj" />

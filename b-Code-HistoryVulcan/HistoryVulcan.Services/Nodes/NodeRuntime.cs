@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text.Json;
 using HistoryVulcan.Core.Commands;
 using HistoryVulcan.Core.Logging;
@@ -6,40 +7,38 @@ using HistoryVulcan.Services.Modules;
 
 namespace HistoryVulcan.Services.Nodes;
 
-/// <summary>Two-node catalog and command routing. Only the local bus can execute a module handler.</summary>
+/// <summary>Shared node catalog and command routing. Each authenticated peer has its own session.</summary>
 internal sealed partial class NodeRuntime : IAsyncDisposable
 {
     private readonly CommandBus _bus;
     private readonly ModuleHost _modules;
     private readonly NodeIdentity _identity;
-    private readonly string _peerId;
     private readonly ModuleOwnershipLedger _ownership;
     private readonly PackageArtifactStore _cache;
-    private readonly ConcurrentDictionary<string, NodeCommandInfo> _remote = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, Func<string, bool>> _confirmations = new();
-    private NodeConnection? _connection;
+    private readonly ConcurrentDictionary<string, (PeerSession Peer, NodeCommandInfo Command)> _remote = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, PeerSession> _peers = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _members = new(StringComparer.Ordinal);
     private readonly object _catalogGate = new();
     private readonly string _stateRoot;
-    private volatile bool _ready;
-    private bool _catchingUp;
-    private NodeCommandInfo[] _frontends = [];
-    private PackageArtifact[] _peerArtifacts = [];
-    private Dictionary<string, string> _peerRunning = new(StringComparer.OrdinalIgnoreCase);
-    private string _peerHostVersion = "";
-    private long _session;
+    private readonly string _selfLabel = Environment.GetEnvironmentVariable("HISTORYVULCAN_NODE_LABEL")?.Trim() is { Length: > 0 } label
+        ? label : "本机";
 
     internal static string LocalHostVersion { get; } =
         typeof(NodeRuntime).Assembly.GetName().Version is { } version ? version.ToString(3) : "";
 
     internal NodeRuntime(CommandBus bus, ModuleHost modules, NodeIdentity identity, string peerId, string stateRoot, string cacheRoot)
+        : this(bus, modules, identity, peerId == identity.NodeId ? [] : [peerId], stateRoot, cacheRoot)
+    {
+    }
+
+    internal NodeRuntime(CommandBus bus, ModuleHost modules, NodeIdentity identity, IEnumerable<string> peerIds,
+        string stateRoot, string cacheRoot, IEnumerable<string>? members = null)
     {
         NodeIdentity.ValidateId(identity.NodeId);
         NodeIdentity.ValidateId(identity.LogicalHostId);
-        NodeIdentity.ValidateId(peerId);
         _bus = bus;
         _modules = modules;
         _identity = identity;
-        _peerId = peerId;
         _stateRoot = stateRoot;
         _ownership = new ModuleOwnershipLedger(stateRoot);
         _cache = new PackageArtifactStore(cacheRoot);
@@ -48,77 +47,148 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         bus.NodeRoute = name => _remote.ContainsKey(name);
         bus.NodeExecutor = ExecuteRemoteAsync;
         bus.Events.Published += Published;
-        _eventPump = Task.Run(SendEventsAsync);
+        _members.TryAdd(identity.NodeId, 0);
+        foreach (var member in members ?? [])
+            AddMember(member);
+        foreach (var peer in peerIds)
+            AddPeer(peer);
         bus.NodeLocalAllowed = name =>
         {
             var source = bus.Registry.GetSource(name);
             if (!source.StartsWith("module:", StringComparison.Ordinal)) return true;
-            var module = source[7..];
-            if (bus.FrontendOwner?.Equals(module, StringComparison.OrdinalIgnoreCase) == true) return true;
-            var state = _ownership.State(module);
-            return !_suspended.ContainsKey(module) && !state.Conflict && state.OwnerNodeId == identity.NodeId;
+            return OwnsModule(source[7..]);
         };
     }
 
     internal NodeIdentity Identity => _identity;
     internal ModuleOwnershipLedger Ownership => _ownership;
     internal PackageArtifactStore Cache => _cache;
-    internal bool Connected => _ready && _connection?.Connected == true;
-    internal bool HasPeer => _peerId != _identity.NodeId;
-    internal NodeCommandInfo[] RemoteCommands => _remote.Values.ToArray();
+    internal bool Connected => _peers.Values.Any(peer => peer.Connected);
+    internal NodeCommandInfo[] RemoteCommands => _remote.Values.Select(route => route.Command).ToArray();
+    internal NodeModuleInventory[] RemoteModules => _peers.Values.SelectMany(peer => peer.Modules
+        .Select(module => new NodeModuleInventory(peer.Id, module))).ToArray();
     internal PackageArtifact[] KnownArtifacts => Artifacts();
+    internal string[] MemberIds => _members.Keys.ToArray();
+    internal string? LastError => _peers.Values.Select(peer => peer.LastError).FirstOrDefault(error => error != null);
 
     internal IReadOnlyList<NodeDevice> Devices()
     {
-        var devices = new List<NodeDevice> { new(_identity.NodeId, "本机", LocalHostVersion, true, true) };
-        if (HasPeer)
-            devices.Add(new NodeDevice(_peerId, "对端", _peerHostVersion, Connected, false));
+        var devices = new List<NodeDevice> { new(_identity.NodeId, _selfLabel, LocalHostVersion, true, true) };
+        devices.AddRange(_peers.Values.OrderBy(peer => peer.Id, StringComparer.Ordinal)
+            .Select(peer => new NodeDevice(peer.Id, peer.Label, peer.HostVersion, peer.Connected, false)
+            {
+                LastError = peer.LastError,
+                Enabled = peer.Enabled,
+            }));
         return devices;
     }
-    internal string[] PendingPackages => HasPeer ? Artifacts().Where(item => !_peerArtifacts.Contains(item)).Select(item => item.Hash).ToArray() : [];
+    internal string[] PendingPackages => Artifacts().Where(item => _peers.Values.Any(peer => peer.SyncPackages && !peer.Artifacts.Contains(item)))
+        .Select(item => item.Hash).ToArray();
 
-    internal NodeConnection Attach(Stream authenticatedStream)
+    internal void SetError(string peerId, string? error)
     {
-        if (_connection?.Connected == true)
-            throw new InvalidOperationException("节点已有连接。");
-        _ready = false;
-        var session = Interlocked.Increment(ref _session);
-        while (_events.Reader.TryRead(out _)) { }
-        _receivedSequence = 0;
-        ClearTransfers();
-        var connection = new NodeConnection(authenticatedStream, (operation, payload, cancellation) =>
+        if (FindPeer(peerId) is { } peer) peer.LastError = error;
+    }
+
+    internal void SetEnabled(string peerId, bool enabled)
+    {
+        if (FindPeer(peerId) is { } peer)
         {
-            cancellation.ThrowIfCancellationRequested();
-            if (session != _session) throw new IOException("节点会话已替换。");
-            return HandleAsync(operation, payload, cancellation);
-        });
-        _connection = connection;
-        return connection;
+            peer.Enabled = enabled;
+            if (!enabled) peer.LastError = null;
+        }
+    }
+
+    internal bool IsConnected(string peerId) => FindPeer(peerId)?.Connected == true;
+
+    internal void AddMember(string nodeId)
+    {
+        NodeIdentity.ValidateId(nodeId);
+        _members.TryAdd(nodeId, 0);
+    }
+
+    internal void AddPeer(string nodeId, string? label = null, bool syncPackages = true)
+    {
+        AddMember(nodeId);
+        if (nodeId == _identity.NodeId) throw new InvalidOperationException("不能连接本机节点。");
+        var peer = new PeerSession(nodeId, label ?? "对端", syncPackages);
+        if (!_peers.TryAdd(nodeId, peer)) throw new InvalidOperationException("节点已登记。");
+    }
+
+    private PeerSession? FindPeer(string? nodeId) => nodeId != null && _peers.TryGetValue(nodeId, out var peer) ? peer : null;
+
+    internal NodeConnection Attach(Stream authenticatedStream) => Attach(_peers.Keys.Single(), authenticatedStream);
+
+    internal NodeConnection Attach(string peerId, Stream authenticatedStream)
+    {
+        var peer = FindPeer(peerId) ?? throw new InvalidOperationException("节点未登记。");
+        lock (peer.Gate)
+        {
+            if (peer.Connection?.Connected == true)
+                throw new InvalidOperationException("节点已有连接。");
+            peer.Ready = false;
+            peer.ReceivedSnapshotRevision = null;
+            var session = Interlocked.Increment(ref peer.Session);
+            peer.ReceivedSequence = 0;
+            peer.EventSequence = 0;
+            ClearTransfers(peer);
+            peer.EventPump ??= Task.Run(() => SendEventsAsync(peer));
+            return peer.Connection = new NodeConnection(authenticatedStream, (operation, payload, cancellation) =>
+            {
+                cancellation.ThrowIfCancellationRequested();
+                if (session != Volatile.Read(ref peer.Session)) throw new IOException("节点会话已替换。");
+                return HandleAsync(peer, operation, payload, cancellation);
+            });
+        }
     }
 
     internal async Task SynchronizeAsync(CancellationToken cancellation = default)
     {
-        await ExchangeSnapshotAsync(cancellation).ConfigureAwait(false);
-        if (_catchingUp)
+        foreach (var peer in _peers.Values.Where(item => item.Connection?.Connected == true))
+            await SynchronizeAsync(peer, cancellation).ConfigureAwait(false);
+    }
+
+    internal Task SynchronizeAsync(string peerId, CancellationToken cancellation)
+        => SynchronizeAsync(FindPeer(peerId)!, cancellation);
+
+    private async Task SynchronizeAsync(PeerSession peer, CancellationToken cancellation)
+    {
+        await ExchangeSnapshotAsync(peer, cancellation).ConfigureAwait(false);
+        if (!await peer.CatchUp.WaitAsync(0, cancellation).ConfigureAwait(false))
             return;
-        _catchingUp = true;
         try
         {
-            await CatchUpPlacementAsync(cancellation).ConfigureAwait(false);
-            await ExchangeSnapshotAsync(cancellation).ConfigureAwait(false);
+            await CatchUpPlacementAsync(peer, cancellation).ConfigureAwait(false);
+            await ExchangeSnapshotAsync(peer, cancellation).ConfigureAwait(false);
         }
         finally
         {
-            _catchingUp = false;
+            peer.CatchUp.Release();
         }
     }
 
-    private async Task ExchangeSnapshotAsync(CancellationToken cancellation)
+    private async Task ExchangeSnapshotAsync(PeerSession peer, CancellationToken cancellation)
     {
-        var snapshot = Decode<NodeSnapshot>(await RequestAsync("snapshot", Snapshot(), cancellation).ConfigureAwait(false));
-        ApplySnapshot(snapshot);
-        _ready = true;
+        var local = Snapshot(peer);
+        // Only peers that advertised revision checks on this connection can receive this request.
+        if (peer.Ready && peer.ReceivedSnapshotRevision is { } remoteRevision)
+        {
+            var probe = new NodeSnapshotProbe(SnapshotRevision(local), remoteRevision);
+            if ((await peer.RequestAsync("snapshot.probe", probe, cancellation).ConfigureAwait(false)).GetBoolean())
+                return;
+        }
+        var snapshot = Decode<NodeSnapshot>(await peer.RequestAsync("snapshot", local, cancellation).ConfigureAwait(false));
+        ApplySnapshot(peer, snapshot);
     }
+
+    private static readonly JsonSerializerOptions SnapshotRevisionJson = new(NodeStateFile.Json)
+    {
+        WriteIndented = false,
+    };
+
+    private static string SnapshotRevision(NodeSnapshot snapshot)
+        // Windows and Linux indent the persisted JSON with different line endings.
+        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(snapshot, SnapshotRevisionJson)));
 
     internal IReadOnlyList<ModuleSceneView> Scenes()
         => _ownership.Read()
@@ -130,55 +200,99 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
             .OrderBy(item => item.Module, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-    private bool CanLoad(ModuleDiscoveryEntry entry)
-    {
-        if (entry.FrontendRole)
-            return true;
-        var state = _ownership.State(entry.Name);
-        return !_suspended.ContainsKey(entry.Name) && !state.Conflict && state.OwnerNodeId == _identity.NodeId;
-    }
+    private bool CanLoad(ModuleDiscoveryEntry entry) => OwnsModule(entry.Name);
 
-    private NodeSnapshot Snapshot()
+    private bool OwnsModule(string module)
+        => !_suspended.ContainsKey(module)
+            && _ownership.State(module) is { Conflict: false } state && state.OwnerNodeId == _identity.NodeId;
+
+    private string? UnownedInstanceNode(string module)
+        => _peers.Values.FirstOrDefault(peer => peer.Connected && peer.UnownedModules.Contains(module))?.Label;
+
+    private NodeSnapshot Snapshot(PeerSession peer)
     {
+        var ownership = _ownership.Read();
+        var localModules = _modules.Modules.Where(module => module.Attached
+            && !_suspended.ContainsKey(module.ModuleName)
+            && ModuleOwnershipLedger.State(ownership, module.ModuleName) is { Conflict: false } state
+            && state.OwnerNodeId == _identity.NodeId)
+            .ToDictionary(module => module.ModuleName, StringComparer.OrdinalIgnoreCase);
         var commands = new List<NodeCommandInfo>();
         foreach (var descriptor in _bus.Registry.All())
         {
             var source = _bus.Registry.GetSource(descriptor.Name);
-            if (!source.StartsWith("module:", StringComparison.Ordinal) || descriptor.HiddenReason != null)
+            if (!source.StartsWith("module:", StringComparison.Ordinal))
                 continue;
             var moduleName = source["module:".Length..];
-            var module = _modules.Modules.FirstOrDefault(item => item.ModuleName.Equals(moduleName, StringComparison.OrdinalIgnoreCase));
-            if (module is not { Attached: true })
+            if (!localModules.TryGetValue(moduleName, out var module))
                 continue;
-            var frontend = _bus.FrontendOwner?.Equals(moduleName, StringComparison.OrdinalIgnoreCase) == true;
-            var state = _ownership.State(moduleName);
-            if (!frontend && (state.Conflict || state.OwnerNodeId != _identity.NodeId))
+            var domain = _bus.Registry.GetDomain(descriptor.Name);
+            var commandClass = _bus.Registry.GetCommandClass(descriptor.Name);
+            var hostedPage = descriptor.HiddenReason != null && peer.HostedPages && module.Ui
+                && IsHostedPageContract(descriptor.Name, domain, commandClass, descriptor.Readonly, descriptor.Level == CommandLevel.Ask);
+            if (descriptor.HiddenReason != null && !hostedPage)
                 continue;
-            commands.Add(new NodeCommandInfo(descriptor.Name, _bus.Registry.GetDomain(descriptor.Name),
-                _bus.Registry.GetCommandClass(descriptor.Name), descriptor.Summary, descriptor.Example,
+            commands.Add(new NodeCommandInfo(descriptor.Name, domain, commandClass, descriptor.Summary, descriptor.Example,
                 descriptor.Parameters.ToArray(), descriptor.Readonly, descriptor.Level == CommandLevel.Ask,
                 descriptor.RequiresUiThread, descriptor.AllowUnspecifiedParameters,
                 new Dictionary<string, string>(descriptor.Annotations), module.ModuleName, module.InstanceId,
-                module.PackageHash, frontend));
+                module.PackageHash) { HostedPage = hostedPage });
         }
-        return new NodeSnapshot(_identity.NodeId, _identity.LogicalHostId, _ownership.Read(), commands.ToArray(), Artifacts())
+        // Do not send a partial causal history for modules involving a member the receiver has not registered.
+        var otherModules = ownership.Where(item => !PeerKnows(peer, item))
+            .Select(item => item.Module).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        ownership = ownership.Where(item => !otherModules.Contains(item.Module)).ToArray();
+        commands.RemoveAll(item => otherModules.Contains(item.Module));
+        var modules = localModules.Values
+            .Where(module => !otherModules.Contains(module.ModuleName))
+            .Select(module => new NodeModuleSummary(module.ModuleName, module.Version, module.Description))
+            .OrderBy(module => module.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        return new NodeSnapshot(_identity.NodeId, _identity.LogicalHostId, ownership, commands.ToArray(), Artifacts())
         {
             HostVersion = LocalHostVersion,
+            MultiNode = true,
+            HostedPages = true,
+            SharedChunkTransfers = true,
+            SnapshotRevisions = true,
+            Members = _members.Keys.Order(StringComparer.Ordinal).ToArray(),
+            Modules = modules,
         };
     }
 
-    private void ApplySnapshot(NodeSnapshot snapshot)
+    private static bool IsHostedPageContract(string name, string domain, string commandClass, bool readOnly, bool asks)
     {
-        lock (_catalogGate) ApplySnapshotCore(snapshot);
+        if (!readOnly || asks || !commandClass.Equals("ui", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return name.Equals(domain + ".ui.describe", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(domain + ".ui.actions", StringComparison.OrdinalIgnoreCase)
+            || name.Equals(domain + ".ui.data", StringComparison.OrdinalIgnoreCase);
     }
 
-    private void ApplySnapshotCore(NodeSnapshot snapshot)
+    private bool PeerKnows(PeerSession peer, OwnershipDecision item)
+        => PeerKnows(peer, item.ActorNodeId) && (item.OwnerNodeId == null || PeerKnows(peer, item.OwnerNodeId));
+
+    private bool PeerKnows(PeerSession peer, string nodeId)
+        => nodeId == peer.Id || nodeId == _identity.NodeId || (peer.MultiNode && peer.Members.Contains(nodeId));
+
+    private void ApplySnapshot(PeerSession peer, NodeSnapshot snapshot)
     {
-        if (snapshot.NodeId != _peerId || snapshot.LogicalHostId != _identity.LogicalHostId)
+        lock (_catalogGate) ApplySnapshotCore(peer, snapshot);
+    }
+
+    private void ApplySnapshotCore(PeerSession peer, NodeSnapshot snapshot)
+    {
+        if (snapshot.NodeId != peer.Id || snapshot.LogicalHostId != _identity.LogicalHostId)
             throw new InvalidDataException("对端身份或逻辑宿主不匹配。");
-        if (snapshot.Ownership.Any(item => (item.ActorNodeId != _peerId && item.ActorNodeId != _identity.NodeId)
-            || (item.OwnerNodeId != null && item.OwnerNodeId != _peerId && item.OwnerNodeId != _identity.NodeId)))
+        if (snapshot.Ownership.Any(item => !_members.ContainsKey(item.ActorNodeId)
+            || (item.OwnerNodeId != null && !_members.ContainsKey(item.OwnerNodeId))))
             throw new InvalidDataException("归属记录包含未登记的节点。");
+        if (snapshot.Members.Length > 128)
+            throw new InvalidDataException("对端成员目录超出容量。");
+        foreach (var member in snapshot.Members) NodeIdentity.ValidateId(member);
+        peer.Members = snapshot.Members.ToHashSet(StringComparer.Ordinal);
+        peer.MultiNode = snapshot.MultiNode;
+        peer.HostedPages = snapshot.HostedPages;
+        peer.SharedChunkTransfers = snapshot.SharedChunkTransfers;
         _ownership.Merge(snapshot.Ownership);
         foreach (var module in _ownership.Read().Select(item => item.Module).Distinct(StringComparer.OrdinalIgnoreCase))
             _ownership.TryReconcileExecution(module);
@@ -188,44 +302,69 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
             if (!owned.Conflict && owned.OwnerNodeId == _identity.NodeId)
                 _suspended.TryRemove(name, out _);
         }
-        _frontends = snapshot.Commands.Where(item => item.Frontend).ToArray();
-        _peerArtifacts = snapshot.Artifacts;
-        _peerHostVersion = snapshot.HostVersion ?? "";
-        _peerRunning = snapshot.Commands
+        peer.Commands = snapshot.Commands.Where(item => !item.HostedPage || (peer.HostedPages
+            && item.Domain.Equals(ModuleDomainNaming.ToDomain(item.Module), StringComparison.OrdinalIgnoreCase)
+            && IsHostedPageContract(item.Name, item.Domain, item.CommandClass, item.Readonly, item.RequiresConfirmation))).ToArray();
+        var advertised = snapshot.Modules ?? peer.Commands
+            .GroupBy(item => item.Module, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new NodeModuleSummary(group.Key, "", "")).ToArray();
+        bool PeerOwns(string module) => _ownership.State(module) is { Conflict: false } state && state.OwnerNodeId == peer.Id;
+        // Older runtimes can advertise an attached module without an ownership decision.
+        peer.UnownedModules = advertised.Where(module => !PeerOwns(module.Name))
+            .Select(module => module.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var inventory = advertised.Where(module => PeerOwns(module.Name))
+            .DistinctBy(module => module.Name, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(module => module.Name, StringComparer.OrdinalIgnoreCase).ToArray();
+        var inventoryChanged = !peer.Modules.SequenceEqual(inventory);
+        peer.Modules = inventory;
+        peer.Artifacts = snapshot.Artifacts;
+        peer.HostVersion = snapshot.HostVersion ?? "";
+        peer.Running = peer.Commands
             .GroupBy(item => item.Module, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.First().PackageHash, StringComparer.OrdinalIgnoreCase);
         foreach (var module in _modules.Modules)
         {
-            if (_bus.FrontendOwner?.Equals(module.ModuleName, StringComparison.OrdinalIgnoreCase) == true)
+            if (!NeedsOwnershipRetirement(module.ModuleName))
                 continue;
-            var state = _ownership.State(module.ModuleName);
-            if (state.Conflict || state.OwnerNodeId != _identity.NodeId)
+            // A package install can release the old registration before publishing its replacement.
+            // An observation from that interval must not retire the replacement by name.
+            var retired = _modules.RetireIfCurrent(module, () =>
             {
-                StopForOwnership(module.ModuleName);
-            }
+                if (!NeedsOwnershipRetirement(module.ModuleName)) return false;
+                _suspended[module.ModuleName] = true;
+                return true;
+            });
+            if (!retired.Success) throw new InvalidOperationException(retired.Message);
         }
 
-        var valid = snapshot.Commands.Where(item => !item.Frontend &&
-            _ownership.State(item.Module) is { Conflict: false } state && state.OwnerNodeId == _peerId)
-            .ToDictionary(item => item.Name, StringComparer.OrdinalIgnoreCase);
+        var valid = _peers.Values.SelectMany(session => session.Commands
+            .Where(item => _ownership.State(item.Module) is { Conflict: false } state && state.OwnerNodeId == session.Id)
+            .Select(command => (Peer: session, Command: command)))
+            .GroupBy(route => route.Command.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(group => group.Count() == 1)
+            .ToDictionary(group => group.Key, group => group.Single(), StringComparer.OrdinalIgnoreCase);
+        var pageChanges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var name in _remote.Keys)
         {
-            if (!valid.ContainsKey(name))
+            if (_remote.TryGetValue(name, out var old) && (!valid.TryGetValue(name, out var next) || next.Peer != old.Peer))
             {
-                if (_bus.Registry.GetSource(name) == "node:" + _peerId)
+                if (_bus.Registry.GetSource(name) == "node:" + old.Peer.Id)
                     _bus.Registry.Unregister(name);
                 _remote.TryRemove(name, out _);
+                if (old.Command.HostedPage) pageChanges.Add(old.Command.Domain);
             }
         }
-        foreach (var (name, info) in valid)
+        foreach (var (name, route) in valid)
         {
-            if (_remote.TryGetValue(name, out var previous) && previous.InstanceId == info.InstanceId
-                && previous.PackageHash == info.PackageHash) continue;
-            if (_bus.Registry.TryGet(name, out _) && _bus.Registry.GetSource(name) != "node:" + _peerId)
-                throw new InvalidOperationException("节点命令与本机目录冲突：" + name);
-            if (_bus.Registry.GetSource(name) == "node:" + _peerId)
+            var (owner, info) = route;
+            var source = "node:" + owner.Id;
+            if (_remote.TryGetValue(name, out var previous) && previous.Command.InstanceId == info.InstanceId
+                && previous.Command.PackageHash == info.PackageHash && previous.Command.HostedPage == info.HostedPage) continue;
+            if (_bus.Registry.TryGet(name, out _) && _bus.Registry.GetSource(name) != source)
+                continue;
+            if (_bus.Registry.GetSource(name) == source)
                 _bus.Registry.Unregister(name);
-            _remote[name] = info;
+            _remote[name] = route;
             _bus.Registry.Register(new CommandDescriptor
             {
                 Name = name,
@@ -238,10 +377,18 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
                 Level = info.RequiresConfirmation ? CommandLevel.Ask : CommandLevel.Run,
                 RequiresUiThread = info.RequiresUiThread,
                 AllowUnspecifiedParameters = info.AllowUnspecifiedParameters,
-                Annotations = new Dictionary<string, string>(info.Annotations) { ["executionNode"] = _peerId },
+                HiddenReason = info.HostedPage ? "已配对节点的页面内部协议" : null,
+                Annotations = new Dictionary<string, string>(info.Annotations) { ["executionNode"] = owner.Id },
                 Handler = CommandDescriptor.Sync(_ => CommandResult.Fail("远端命令必须经过节点路由。")),
-            }, "node:" + _peerId);
+            }, source);
+            if (info.HostedPage || previous.Command?.HostedPage == true) pageChanges.Add(info.Domain);
         }
+        peer.ReceivedSnapshotRevision = snapshot.SnapshotRevisions ? SnapshotRevision(snapshot) : null;
+        peer.Ready = true;
+        if (pageChanges.Count > 0)
+            _bus.Events.Publish("vulcan.node.pages.changed", "host", new { domains = pageChanges.Order(StringComparer.Ordinal).ToArray() });
+        if (inventoryChanged)
+            _bus.Events.Publish("vulcan.node.modules.changed", "host", new { nodeId = peer.Id });
     }
 
     private async Task<CommandResult> ExecuteRemoteAsync(string text, string source, bool quiet, CancellationToken cancellation)
@@ -249,21 +396,21 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         var request = CommandRequest.Create(text, _bus.Registry);
         if (request.SyntaxError != null)
             return CommandResult.Fail(request.SyntaxError);
-        if (!_remote.TryGetValue(request.Name, out var command))
+        if (!_remote.TryGetValue(request.Name, out var route))
             return CommandResult.Fail("远端目录已改变。");
-        if (!Connected)
+        var (peer, command) = route;
+        if (!peer.Connected)
             return CommandResult.Fail("模块所属节点离线；未在本机装载替代实例。");
         var ownership = _ownership.State(command.Module);
-        if (ownership.Conflict || ownership.OwnerNodeId != _peerId)
+        if (ownership.Conflict || ownership.OwnerNodeId != peer.Id)
             return CommandResult.Fail("模块归属已改变或存在冲突，请刷新目录。");
         var id = Guid.NewGuid().ToString("N");
-        var origin = NodeExecutionScope.Current;
-        _confirmations[id] = prompt => origin != null ? origin.Confirm(prompt) : _bus.RequestConfirmation(prompt);
+        peer.Confirmations[id] = CaptureConfirmation();
         try
         {
-            var result = Decode<NodeExecutionResult>(await RequestAsync("execute", new NodeCommandCall(
+            var result = Decode<NodeExecutionResult>(await peer.RequestAsync("execute", new NodeCommandCall(
                 id, text, command.Module, command.InstanceId, command.PackageHash,
-                ownership.Heads.Single(), quiet), cancellation).ConfigureAwait(false));
+                ownership.Heads.Single(), quiet) { HostedPage = command.HostedPage }, cancellation).ConfigureAwait(false));
             return new CommandResult { Success = result.Success, Message = result.Message, Data = result.Data };
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException)
@@ -272,71 +419,93 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
             {
                 Success = false,
                 Message = ex.Message,
-                Data = new { nodeId = _peerId, outcome = "unknown", replayed = false }
+                Data = new { nodeId = peer.Id, outcome = "unknown", replayed = false }
             };
         }
         finally
         {
-            _confirmations.TryRemove(id, out _);
+            peer.Confirmations.TryRemove(id, out _);
         }
     }
 
-    private async Task<JsonElement> HandleAsync(string operation, JsonElement payload, CancellationToken cancellation)
+    private async Task<JsonElement> HandleAsync(PeerSession peer, string operation, JsonElement payload, CancellationToken cancellation)
     {
-        if (operation != "snapshot" && !_ready)
+        if (operation != "snapshot" && !peer.Ready)
             throw new InvalidOperationException("逻辑宿主握手尚未完成。");
         switch (operation)
         {
             case "event":
-                ReceiveEvent(Decode<NodeEvent>(payload));
+                ReceiveEvent(peer, Decode<NodeEvent>(payload));
                 return Encode(new { });
             case "snapshot":
-                ApplySnapshot(Decode<NodeSnapshot>(payload));
-                _ready = true;
-                return Encode(Snapshot());
+                ApplySnapshot(peer, Decode<NodeSnapshot>(payload));
+                return Encode(Snapshot(peer));
+            case "snapshot.probe":
+                var probe = Decode<NodeSnapshotProbe>(payload);
+                return Encode(probe.LocalRevision == peer.ReceivedSnapshotRevision
+                    && probe.RemoteRevision == SnapshotRevision(Snapshot(peer)));
             case "execute":
-                return Encode(await ExecuteLocalAsync(Decode<NodeCommandCall>(payload), cancellation).ConfigureAwait(false));
+                return Encode(await ExecuteLocalAsync(peer, Decode<NodeCommandCall>(payload), cancellation).ConfigureAwait(false));
             case "confirm":
                 var callback = Decode<NodeCallback>(payload);
-                return Encode(_confirmations.TryGetValue(callback.CallId, out var confirm) && confirm(callback.Message));
+                return Encode(peer.Confirmations.TryGetValue(callback.CallId, out var confirm) && confirm(callback.Message));
             case "progress":
                 var progress = Decode<NodeCallback>(payload);
-                if (_confirmations.ContainsKey(progress.CallId))
+                if (peer.Confirmations.ContainsKey(progress.CallId))
                     _bus.Log.Info("cmd:progress:node", progress.Message);
                 return Encode(new { });
             default:
+                if (operation.StartsWith("transfer.", StringComparison.Ordinal) && peer.SharedChunkTransfers)
+                    return await HandleTransferAsync(peer, operation, payload, cancellation).ConfigureAwait(false);
                 if (operation.StartsWith("module.data.", StringComparison.Ordinal))
-                    return await HandleModuleDataAsync(operation, payload, cancellation).ConfigureAwait(false);
+                    return await HandleModuleDataAsync(peer, operation, payload, cancellation).ConfigureAwait(false);
                 if (operation.StartsWith("ownership.", StringComparison.Ordinal))
-                    return await HandleOwnershipAsync(operation, payload, cancellation).ConfigureAwait(false);
-                return await HandlePackageAsync(operation, payload, cancellation).ConfigureAwait(false);
+                    return await HandleOwnershipAsync(peer, operation, payload, cancellation).ConfigureAwait(false);
+                return await HandlePackageAsync(peer, operation, payload, cancellation).ConfigureAwait(false);
         }
     }
 
-    private async Task<NodeExecutionResult> ExecuteLocalAsync(NodeCommandCall call, CancellationToken cancellation)
+    private Func<string, bool> CaptureConfirmation()
+    {
+        if (NodeExecutionScope.Current is { } origin)
+            return origin.Confirm;
+        var context = ExecutionContext.Capture();
+        if (context == null)
+            return _ => false;
+        return prompt =>
+        {
+            var approved = false;
+            ExecutionContext.Run(context, _ => approved = _bus.RequestConfirmation(prompt), null);
+            return approved;
+        };
+    }
+
+    private async Task<NodeExecutionResult> ExecuteLocalAsync(PeerSession peer, NodeCommandCall call, CancellationToken cancellation)
     {
         var request = CommandRequest.Create(call.Text, _bus.Registry);
         var state = _ownership.State(call.Module);
         var module = _modules.Modules.FirstOrDefault(item => item.ModuleName == call.Module);
-        if (request.SyntaxError != null || request.Descriptor is not { HiddenReason: null }
+        if (request.SyntaxError != null || request.Descriptor is not { } descriptor
             || _bus.Registry.GetSource(request.Name) != "module:" + call.Module
             || module is not { Attached: true } || module.InstanceId != call.InstanceId || module.PackageHash != call.PackageHash
-            || (call.Frontend
-                ? _bus.FrontendOwner != call.Module
-                : state.Conflict || state.OwnerNodeId != _identity.NodeId || !state.Heads.Contains(call.OwnershipHead)))
+            || _suspended.ContainsKey(call.Module) || state.Conflict || state.OwnerNodeId != _identity.NodeId
+            || call.OwnershipHead == null || !state.Heads.Contains(call.OwnershipHead))
             return new NodeExecutionResult(false, "目标归属、实例或命令目录已改变，未执行。", null);
+        if (descriptor.HiddenReason != null && (!call.HostedPage || !peer.HostedPages || !module.Ui
+            || !IsHostedPageContract(request.Name, request.Domain, request.CommandClass, descriptor.Readonly, descriptor.Level == CommandLevel.Ask)))
+            return new NodeExecutionResult(false, "此内部指令不属于可跨节点调用的页面协议。", null);
         using var scope = new NodeExecutionScope(prompt =>
         {
-            try { return RequestAsync("confirm", new NodeCallback(call.CallId, request.Mask(prompt)), cancellation).GetAwaiter().GetResult().GetBoolean(); }
+            try { return peer.RequestAsync("confirm", new NodeCallback(call.CallId, request.Mask(prompt)), cancellation).GetAwaiter().GetResult().GetBoolean(); }
             catch (Exception) { return false; }
         }, line =>
         {
-            try { RequestAsync("progress", new NodeCallback(call.CallId, line), cancellation).GetAwaiter().GetResult(); }
+            try { peer.RequestAsync("progress", new NodeCallback(call.CallId, line), cancellation).GetAwaiter().GetResult(); }
             catch (Exception) { /* A disconnected progress channel cannot replay the command. */ }
         });
         var result = call.Quiet
-            ? await _bus.InvokeAsync(call.Text, "node:" + _peerId, cancellation).ConfigureAwait(false)
-            : await _bus.ExecuteAsync(call.Text, "node:" + _peerId, cancellation).ConfigureAwait(false);
+            ? await _bus.InvokeAsync(call.Text, "node:" + peer.Id, cancellation).ConfigureAwait(false)
+            : await _bus.ExecuteAsync(call.Text, "node:" + peer.Id, cancellation).ConfigureAwait(false);
         result = request.RedactResult(result);
         try
         {
@@ -348,10 +517,6 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         }
     }
 
-    private Task<JsonElement> RequestAsync(string operation, object payload, CancellationToken cancellation)
-        => _connection?.RequestAsync(operation, payload, TimeSpan.FromSeconds(60), cancellation)
-            ?? throw new IOException("节点未连接。");
-
     private static T Decode<T>(JsonElement value) => value.Deserialize<T>(NodeStateFile.Json)
         ?? throw new InvalidDataException("节点载荷为空。");
     private static JsonElement Encode(object value) => JsonSerializer.SerializeToElement(value, NodeStateFile.Json);
@@ -360,12 +525,14 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
     {
         _bus.Events.Published -= Published;
         _eventStop.Cancel();
-        if (_eventPump != null) await _eventPump.ConfigureAwait(false);
-        if (_connection != null)
-            await _connection.DisposeAsync().ConfigureAwait(false);
+        foreach (var peer in _peers.Values)
+        {
+            if (peer.EventPump != null) await peer.EventPump.ConfigureAwait(false);
+            if (peer.Connection != null) await peer.Connection.DisposeAsync().ConfigureAwait(false);
+            ClearTransfers(peer);
+        }
         _bus.NodeRoute = null;
         _bus.NodeExecutor = null;
         _bus.NodeLocalAllowed = null;
-        ClearTransfers();
     }
 }

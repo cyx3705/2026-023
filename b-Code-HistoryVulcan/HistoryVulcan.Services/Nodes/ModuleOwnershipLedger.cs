@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using HistoryVulcan.Services.Modules;
 
@@ -96,9 +97,12 @@ internal sealed class ModuleOwnershipLedger(string stateRoot)
             heads.Select(item => item.Id).Order(StringComparer.Ordinal).ToArray(), heads.Length > 1);
     }
 
-    private static string Identity(OwnershipDecision decision)
-        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            decision with { Id = "" }, NodeStateFile.Json)));
+    private static string Identity(OwnershipDecision decision, string newline = "\r\n")
+    {
+        // Keep the existing Windows IDs valid on every platform. Older Linux IDs remain valid on read.
+        var serialized = JsonSerializer.Serialize(decision with { Id = "" }, NodeStateFile.Json);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(serialized.ReplaceLineEndings(newline))));
+    }
 
     private static void Validate(OwnershipDecision[] decisions)
     {
@@ -113,7 +117,8 @@ internal sealed class ModuleOwnershipLedger(string stateRoot)
             NodeIdentity.ValidateId(item.ActorNodeId);
             if (item.OwnerNodeId != null)
                 NodeIdentity.ValidateId(item.OwnerNodeId);
-            if (!item.Id.Equals(Identity(item), StringComparison.Ordinal))
+            if (!item.Id.Equals(Identity(item), StringComparison.Ordinal)
+                && !item.Id.Equals(Identity(item, "\n"), StringComparison.Ordinal))
                 throw new InvalidDataException("归属决定的内容与身份不一致。");
             if (item.Parents.Distinct(StringComparer.Ordinal).Count() != item.Parents.Length)
                 throw new InvalidDataException("归属决定重复引用前序修订。");

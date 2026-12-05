@@ -13,7 +13,7 @@ internal static class NodeCommands
     {
         var records = Path.Combine(dataRoot, "Nodes", "Deliveries");
         var cache = new PackageArtifactStore(Path.Combine(dataRoot, "Nodes", "Cache"));
-        Add("identity", "显示节点身份及用于双向配对的证书 SHA-256", [], true,
+        Add("identity", "显示节点身份及用于配对的证书 SHA-256", [], true,
             _ => Task.FromResult(CommandResult.Ok("节点配对身份", service.PairingIdentity())));
         Add("status", "显示连接、归属历史、远端目录和事件缺口", [], true,
             _ => Task.FromResult(CommandResult.Ok("节点状态", new
@@ -23,36 +23,39 @@ internal static class NodeCommands
                 service.LastError,
                 enabled = service.Runtime != null,
                 connected = service.Runtime?.Connected ?? false,
+                devices = service.Runtime?.Devices() ?? LocalOnly(),
                 ownership = service.Runtime?.Ownership.Read() ?? [],
                 commands = service.Runtime?.RemoteCommands ?? [],
                 eventGaps = service.Runtime?.EventGaps ?? 0,
                 artifacts = service.Runtime?.KnownArtifacts ?? [],
                 pendingPackages = service.Runtime?.PendingPackages ?? [],
             })));
-        Add("configure", "配置本机与对端的双向证书配对", [
+        Add("configure", "为同一逻辑宿主登记节点并使用双向证书配对", [
             Text("group", "逻辑宿主 GUID", true), Text("peer", "对端节点 GUID", true),
             Text("fingerprint", "对端证书 SHA-256", true), Text("host", "对端地址", true),
             Text("port", "对端端口", true), Text("listen", "本机监听地址，默认 127.0.0.1"),
-            Text("listenPort", "本机监听端口，0 表示主动连接"), Text("preload", "预装载共享目录，可省略")], false,
+            Text("listenPort", "本机监听端口，0 表示主动连接"), Text("preload", "预装载共享目录，可省略"),
+            Text("label", "设备显示名"), Text("members", "逻辑宿主中其它可信节点 GUID，以逗号分隔"),
+            new ParameterSpec { Name = "syncPackages", Type = ParamType.Bool, Description = "是否自动同步缓存包，新增对端默认关闭" }], false,
             context =>
             {
                 service.Configure(new NodeOptions(context.RequireString("group"), context.GetString("listen") ?? "127.0.0.1",
                     context.GetInt("listenPort"), new NodePeer(context.RequireString("peer"), context.RequireString("fingerprint"),
-                        context.RequireString("host"), context.GetInt("port")), context.GetString("preload")));
+                        context.RequireString("host"), context.GetInt("port")), context.GetString("preload"))
+                {
+                    Label = context.GetString("label"),
+                    Members = context.GetString("members")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [],
+                }, context.Has("syncPackages") ? context.GetBool("syncPackages") : null);
                 return Task.FromResult(CommandResult.Ok("配对配置已保存；活宿主立即连接，离线 CLI 在下次服务启动时连接。"));
             });
         Add("own", "分配或迁移模块归属及数据", [
             Text("module", "模块身份", true), Text("target", "节点 GUID、local 或 preload", true),
             Text("heads", "status 中该模块的当前头修订，以逗号分隔；初次用 none", true),
-            Text("mode", "assign/migrate/takeover/resolve", true), Text("data", "必须为 follow-load", true)], false,
+            Text("mode", "assign/adopt/migrate/takeover/resolve；adopt 收录本机包和现用数据", true), Text("data", "必须为 follow-load", true)], false,
             async context => CommandResult.Ok("归属已记录；按明确制品执行 deliver 才会装载。",
                 await RequireRuntime().ChangeOwnershipAsync(context.RequireString("module"), context.RequireString("target"),
                     context.RequireString("heads") == "none" ? [] : context.RequireString("heads").Split(','),
                     context.RequireString("mode"), context.RequireString("data"), _ => true, context.Cancellation).ConfigureAwait(false)));
-        Add("frontend", "在指定节点执行前端指令", [
-            Text("node", "节点 GUID 或 local", true), Text("command", "完整前端指令", true)], false,
-            context => RequireRuntime().ExecuteFrontendAsync(context.RequireString("node"), context.RequireString("command"),
-                false, context.Cancellation));
         Add("invoke", "经活宿主总线调用已登记的可见模块命令；按归属路由", [Text("command", "完整模块指令", true)], false,
             context =>
             {
@@ -127,6 +130,57 @@ internal static class NodeCommands
             context => Verify(Read(context.RequireString("id")), context.Cancellation));
         Add("devices", "列出节点、已装模块包和模块归属", [], true,
             _ => Task.FromResult(CommandResult.Ok("设备", DeviceCatalog())));
+        Add("connection", "上线或下线指定 Vulcan 节点", [
+            Text("node", "已登记的对端节点 GUID", true),
+            new ParameterSpec { Name = "on", Type = ParamType.Bool, Required = true, Description = "true 上线，false 下线" }], false,
+            async context =>
+            {
+                var node = context.RequireString("node");
+                var enabled = context.GetBool("on");
+                if (enabled) await service.EnsureConnectedAsync(node, context.Cancellation).ConfigureAwait(false);
+                else await service.SetConnectionAsync(node, false, context.Cancellation).ConfigureAwait(false);
+                return CommandResult.Ok(enabled ? "节点已上线。" : "节点已下线。", DeviceCatalog());
+            });
+        Add("pairssh", "使用已信任的 SSH 主机配对", [
+            Text("alias", "OpenSSH 已信任的主机名或别名，例如 greencloud-uk", true),
+            new ParameterSpec { Name = "kind", Required = true, AllowedValues = ["docker", "linux", "windows"],
+                Description = "远端 Vulcan 宿主的部署类型" },
+            new ParameterSpec { Name = "port", Type = ParamType.Int, Default = "47884", Description = "远端节点监听端口，默认 47884" },
+            Text("label", "设备列表里的显示名称"), Text("container", "Docker 容器名，默认 historyvulcan")], false,
+            async context => CommandResult.Ok("SSH 节点已配对并连接。", new
+            {
+                nodeId = await service.PairSshAsync(new NodeSshEndpoint(context.RequireString("alias"),
+                    context.RequireString("kind"), context.GetInt("port"), context.GetString("container") ?? "historyvulcan"),
+                    context.GetString("label"), context.Cancellation)
+                    .ConfigureAwait(false),
+            }));
+        Add("deploy", "连接目标并部署已安装的模块包", [
+            Text("module", "模块清单中的完整名称", true),
+            Text("target", "local 或已登记的节点 GUID", true)], false,
+            async context =>
+            {
+                var name = context.RequireString("module");
+                var target = context.RequireString("target");
+                var installed = modules.InstalledModuleNames().FirstOrDefault(module => module.Equals(name, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new InvalidOperationException("本机没有选中模块的安装包。");
+                var path = Path.Combine(modules.ModulesDirectory, installed + ModuleNupkg.Extension);
+                if (!ModuleNupkg.TryRead(path, out _, out _, out _))
+                    throw new InvalidOperationException("本机模块包已变更或无法读取。");
+                if (target == "local" && service.Runtime == null && service.Running)
+                    return modules.InstallPackage(path);
+                var runtime = RequireRuntime();
+                await service.EnsureConnectedAsync(target, context.Cancellation).ConfigureAwait(false);
+                var state = runtime.Ownership.State(installed);
+                if (state.OwnerNodeId is { } source)
+                    await service.EnsureConnectedAsync(source, context.Cancellation).ConfigureAwait(false);
+                if (!state.Conflict && state.Heads.Length > 0
+                    && state.OwnerNodeId != (target == "local" ? service.Identity.NodeId : target))
+                    return CommandResult.Ok(await runtime.PlaceAsync(installed, target, context.Cancellation, requireConnected: true)
+                        .ConfigureAwait(false));
+                var sent = await runtime.DeliverAsync(path, target, _ => true, context.Cancellation).ConfigureAwait(false);
+                return sent.Success ? CommandResult.Ok($"{installed} {sent.Artifact.Version} 已部署。", sent)
+                    : CommandResult.Fail(sent.Error ?? "模块未完成部署。");
+            });
         Add("refresh", "用本机宿主和模块包同步已连接节点", [], false,
             async context => CommandResult.Ok(service.Runtime == null
                 ? RefreshLocalPackages()
@@ -176,9 +230,9 @@ internal static class NodeCommands
                     .ToArray();
             var scenes = runtime?.Scenes() ?? [];
             // 8.0.2：模块区实际有包的模块。归属账本是只增不减的因果历史，卸载后仍留着记录；
-            // 列模块要以它为准，账本只给装载列。包会在两台设备间同步，本机模块区即全集。
+            // 列模块以本机模块区为准，账本用于显示装载位置。
             var installed = modules.InstalledModuleNames();
-            return BusJson.ToElement(new { devices, placements, scenes, installed });
+            return BusJson.ToElement(new { devices, placements, scenes, installed, modules = runtime?.RemoteModules ?? [] });
         }
         string RefreshLocalPackages()
         {
@@ -208,8 +262,6 @@ internal static class NodeCommands
         }
         async Task<string> PlaceAsync(string module, string target, CancellationToken cancellation)
         {
-            if (bus.FrontendOwner?.Equals(module, StringComparison.OrdinalIgnoreCase) == true)
-                throw new InvalidOperationException("前端按节点定位，不在装载区改归属。");
             if (service.Runtime == null)
             {
                 if (target is "none" or "preload")
@@ -288,6 +340,9 @@ internal static class NodeCommands
     private static string ExampleValue(string name) => name switch
     {
         "heads" => "none",
+        "on" => "true",
+        "alias" => "example-node",
+        "kind" => "docker",
         "mode" => "assign",
         "data" => "follow-load",
         "port" => "47880",

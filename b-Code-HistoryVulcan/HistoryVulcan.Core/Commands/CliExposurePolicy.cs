@@ -44,7 +44,6 @@ internal static class CliExposurePolicy
         "vulcan.node.status",
         "vulcan.node.configure",
         "vulcan.node.own",
-        "vulcan.node.frontend",
         "vulcan.node.invoke",
         "vulcan.node.deliver",
         "vulcan.node.receipt",

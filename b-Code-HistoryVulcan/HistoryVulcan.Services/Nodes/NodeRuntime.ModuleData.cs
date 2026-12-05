@@ -1,4 +1,7 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
+using HistoryVulcan.Core.Logging;
 using HistoryVulcan.Services.Modules;
 
 namespace HistoryVulcan.Services.Nodes;
@@ -12,60 +15,142 @@ internal sealed record ModuleDataRequest(string Module, string Head);
 internal sealed partial class NodeRuntime
 {
     private const long MaximumModuleDataBytes = 32L * 1024 * 1024;
+    private const long MaximumModuleArchiveBytes = MaximumModuleDataBytes + 4L * 1024 * 1024;
+    private const int MaximumModuleDataFiles = 4096;
 
     private string MovedPath => Path.Combine(_stateRoot, "module-data-moved.json");
 
-    private async Task CatchUpPlacementAsync(CancellationToken cancellation)
+    private async Task CatchUpPlacementAsync(PeerSession peer, CancellationToken cancellation)
     {
-        if (!Connected)
+        if (!peer.Connected)
             return;
         foreach (var module in _ownership.Read().Select(item => item.Module).Distinct(StringComparer.OrdinalIgnoreCase).ToArray())
         {
-            var state = _ownership.State(module);
-            if (state.Conflict || state.Heads.Length != 1 || state.OwnerNodeId == null)
-                continue;
-            await MoveModuleDataAsync(module, state, cancellation).ConfigureAwait(false);
-            if (state.OwnerNodeId == _identity.NodeId)
-                await EnsureLocalInstalledAsync(module, state.Heads[0], cancellation).ConfigureAwait(false);
-            else if (state.OwnerNodeId == _peerId && !_peerRunning.ContainsKey(module))
-                await EnsurePeerInstalledAsync(module, state.Heads[0], cancellation).ConfigureAwait(false);
+            try
+            {
+                await CatchUpModuleAsync(peer, module, cancellation).ConfigureAwait(false);
+                peer.PlacementErrors.Remove(module);
+            }
+            catch (Exception ex) when (peer.Connected && !cancellation.IsCancellationRequested
+                && ex is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                var detail = ex.GetType().Name + "：" + ex.Message;
+                if (!peer.PlacementErrors.TryGetValue(module, out var previous) || previous != detail)
+                    _bus.Log.Warn("node", $"模块 {module} 向 {peer.Label} 同步未完成：{detail}");
+                peer.PlacementErrors[module] = detail;
+            }
         }
     }
 
-    private async Task MoveModuleDataAsync(string module, OwnershipState state, CancellationToken cancellation)
+    private async Task CatchUpModuleAsync(PeerSession peer, string module, CancellationToken cancellation)
     {
-        var head = _ownership.Read().Single(item => item.Id == state.Heads[0]);
+        var state = _ownership.State(module);
+        if (state.Conflict || state.Heads.Length != 1 || state.OwnerNodeId == null)
+            return;
+        var head = RequireHead(module, state.Heads[0], state);
+        if (_ownership.Read().Any(item => item.Module.Equals(module, StringComparison.OrdinalIgnoreCase) && !PeerKnows(peer, item)))
+            return;
         var source = DataSource(head);
+        await MoveModuleDataAsync(peer, module, state, head, source, cancellation).ConfigureAwait(false);
+        if (state.OwnerNodeId == _identity.NodeId && (source == null || Moved(module + "\n" + head.Id)))
+            await EnsureLocalInstalledAsync(module, head.Id, cancellation).ConfigureAwait(false);
+        else if (state.OwnerNodeId == peer.Id && !peer.Running.ContainsKey(module)
+            && (source == null || (source == _identity.NodeId && Moved(module + "\n" + head.Id))))
+            await EnsurePeerInstalledAsync(peer, module, head.Id, cancellation).ConfigureAwait(false);
+    }
+
+    private async Task MoveModuleDataAsync(PeerSession peer, string module, OwnershipState state, OwnershipDecision head,
+        string? source, CancellationToken cancellation)
+    {
         var key = module + "\n" + head.Id;
         if (source == null || Moved(key))
             return;
-        if (source == _identity.NodeId && state.OwnerNodeId == _peerId)
+        if (source == _identity.NodeId && state.OwnerNodeId == peer.Id)
+            await SendPlacementDataAsync(peer, new ModuleDataRequest(module, head.Id), cancellation).ConfigureAwait(false);
+        else if (source == peer.Id && state.OwnerNodeId == _identity.NodeId)
         {
-            var shipment = ReadShipment(module, head.Id);
-            var accepted = (await RequestAsync("module.data.accept", shipment, cancellation).ConfigureAwait(false)).GetBoolean();
-            if (!accepted)
+            if (peer.SharedChunkTransfers)
+            {
+                await peer.RequestAsync("module.data.send", new ModuleDataRequest(module, head.Id), cancellation).ConfigureAwait(false);
                 return;
-            MarkMoved(key);
-            if (shipment.Present)
-                DeleteModuleData(module);
-        }
-        else if (source == _peerId && state.OwnerNodeId == _identity.NodeId)
-        {
-            var shipment = Decode<ModuleDataShipment>(await RequestAsync("module.data.offer",
+            }
+            var shipment = Decode<ModuleDataShipment>(await peer.RequestAsync("module.data.offer",
                 new ModuleDataRequest(module, head.Id), cancellation).ConfigureAwait(false));
             if (shipment.Module != module || shipment.Head != head.Id)
                 throw new InvalidDataException("模块数据回执与装载修订不一致。");
             if (shipment.Present)
                 ReplaceModuleData(shipment);
             MarkMoved(key);
-            await RequestAsync("module.data.taken", new ModuleDataRequest(module, head.Id), cancellation).ConfigureAwait(false);
+            await peer.RequestAsync("module.data.taken", new ModuleDataRequest(module, head.Id), cancellation).ConfigureAwait(false);
         }
+    }
+
+    private async Task SendPlacementDataAsync(PeerSession peer, ModuleDataRequest request, CancellationToken cancellation)
+    {
+        await peer.SendModuleData.WaitAsync(cancellation).ConfigureAwait(false);
+        try
+        {
+            var shipment = OfferShipment(peer, request);
+            var key = request.Module + "\n" + request.Head;
+            if (Moved(key)) return;
+            var accepted = peer.SharedChunkTransfers
+                ? await SendModuleDataAsync(peer, shipment, cancellation).ConfigureAwait(false)
+                : (await peer.RequestAsync("module.data.accept", shipment, cancellation).ConfigureAwait(false)).GetBoolean();
+            if (!accepted)
+                throw new IOException("目标未确认模块数据，保留源数据。");
+            TakeShipment(peer, request);
+        }
+        finally { peer.SendModuleData.Release(); }
+    }
+
+    private async Task<bool> SendModuleDataAsync(PeerSession peer, ModuleDataShipment shipment, CancellationToken cancellation)
+    {
+        using var content = new MemoryStream();
+        using (var archive = new ZipArchive(content, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach (var file in shipment.Files)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                using var entry = archive.CreateEntry(SafeRelative(file.Path), CompressionLevel.Fastest).Open();
+                await entry.WriteAsync(file.Bytes, cancellation).ConfigureAwait(false);
+            }
+        }
+        if (content.Length > MaximumModuleArchiveBytes)
+            throw new InvalidDataException("模块数据归档超过传输上限。");
+        content.Position = 0;
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(content, cancellation).ConfigureAwait(false));
+        content.Position = 0;
+        var data = new ModuleDataTransfer(shipment.Module, shipment.Head, content.Length, hash);
+        return (await SendTransferAsync(peer, new TransferOffer(ModuleData: data), content, cancellation)
+            .ConfigureAwait(false)).GetBoolean();
+    }
+
+    private static ModuleDataShipment ReadModuleDataArchive(ModuleDataTransfer data, Stream content)
+    {
+        using var archive = new ZipArchive(content, ZipArchiveMode.Read, leaveOpen: true);
+        if (archive.Entries.Count > MaximumModuleDataFiles)
+            throw new InvalidDataException("模块数据文件数超过上限。");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new List<ModuleDataFile>(archive.Entries.Count);
+        long remaining = MaximumModuleDataBytes;
+        foreach (var entry in archive.Entries)
+        {
+            var path = SafeRelative(entry.FullName);
+            if (!names.Add(path) || entry.Length < 0 || entry.Length > remaining)
+                throw new InvalidDataException("模块数据归档路径重复或展开大小超过上限。");
+            var bytes = new byte[(int)entry.Length];
+            using var stream = entry.Open();
+            stream.ReadExactly(bytes);
+            if (stream.ReadByte() != -1)
+                throw new InvalidDataException("模块数据文件与记录长度不一致。");
+            files.Add(new ModuleDataFile(path, bytes));
+            remaining -= bytes.Length;
+        }
+        return new ModuleDataShipment(data.Module, data.Head, files.Count > 0, files.ToArray());
     }
 
     private async Task EnsureLocalInstalledAsync(string module, string head, CancellationToken cancellation)
     {
-        if (_bus.FrontendOwner?.Equals(module, StringComparison.OrdinalIgnoreCase) == true)
-            return;
         if (_modules.Modules.Any(item => item.ModuleName.Equals(module, StringComparison.OrdinalIgnoreCase) && item.Attached))
             return;
         var artifact = await ArtifactForAsync(module, cancellation).ConfigureAwait(false);
@@ -73,12 +158,12 @@ internal sealed partial class NodeRuntime
             InstallLocal(artifact, head);
     }
 
-    private async Task EnsurePeerInstalledAsync(string module, string head, CancellationToken cancellation)
+    private async Task EnsurePeerInstalledAsync(PeerSession peer, string module, string head, CancellationToken cancellation)
     {
         var artifact = await ArtifactForAsync(module, cancellation).ConfigureAwait(false);
         if (artifact == null)
             return;
-        var noted = await InstallOnPeerAsync(module, artifact, head, cancellation).ConfigureAwait(false);
+        var noted = await InstallOnPeerAsync(peer, module, artifact, head, cancellation).ConfigureAwait(false);
         if (noted.Contains("未能", StringComparison.Ordinal) || noted.Contains("失败", StringComparison.Ordinal))
             throw new IOException(noted);
     }
@@ -92,30 +177,30 @@ internal sealed partial class NodeRuntime
             && File.Exists(_cache.PathFor(item.Hash)));
     }
 
-    private Task<JsonElement> HandleModuleDataAsync(string operation, JsonElement payload, CancellationToken cancellation)
+    private async Task<JsonElement> HandleModuleDataAsync(PeerSession peer, string operation, JsonElement payload, CancellationToken cancellation)
     {
         cancellation.ThrowIfCancellationRequested();
         switch (operation)
         {
+            case "module.data.send" when peer.SharedChunkTransfers:
+                await SendPlacementDataAsync(peer, Decode<ModuleDataRequest>(payload), cancellation).ConfigureAwait(false);
+                return Encode(true);
             case "module.data.accept":
-                AcceptShipment(Decode<ModuleDataShipment>(payload));
-                return Task.FromResult(Encode(true));
+                AcceptShipment(peer, Decode<ModuleDataShipment>(payload));
+                return Encode(true);
             case "module.data.offer":
-                return Task.FromResult(Encode(OfferShipment(Decode<ModuleDataRequest>(payload))));
+                return Encode(OfferShipment(peer, Decode<ModuleDataRequest>(payload)));
             case "module.data.taken":
-                TakeShipment(Decode<ModuleDataRequest>(payload));
-                return Task.FromResult(Encode(true));
+                TakeShipment(peer, Decode<ModuleDataRequest>(payload));
+                return Encode(true);
             default:
                 throw new InvalidOperationException("未知模块数据操作。");
         }
     }
 
-    private void AcceptShipment(ModuleDataShipment shipment)
+    private void AcceptShipment(PeerSession peer, ModuleDataShipment shipment)
     {
-        var state = _ownership.State(shipment.Module);
-        var head = RequireHead(shipment.Module, shipment.Head, state);
-        if (state.OwnerNodeId != _identity.NodeId || DataSource(head) != _peerId)
-            throw new InvalidOperationException("只有执行节点接收上一个装载机的模块数据。");
+        ValidateModuleDataReceiver(peer, shipment.Module, shipment.Head);
         if (Moved(shipment.Module + "\n" + shipment.Head))
             return;
         if (shipment.Present)
@@ -123,24 +208,34 @@ internal sealed partial class NodeRuntime
         MarkMoved(shipment.Module + "\n" + shipment.Head);
     }
 
-    private ModuleDataShipment OfferShipment(ModuleDataRequest request)
+    private void ValidateModuleDataReceiver(PeerSession peer, string module, string headId)
+    {
+        var state = _ownership.State(module);
+        var head = RequireHead(module, headId, state);
+        if (state.OwnerNodeId != _identity.NodeId || DataSource(head) != peer.Id)
+            throw new InvalidOperationException("只有执行节点接收上一个装载机的模块数据。");
+    }
+
+    private ModuleDataShipment OfferShipment(PeerSession peer, ModuleDataRequest request)
     {
         var state = _ownership.State(request.Module);
         var head = RequireHead(request.Module, request.Head, state);
-        if (state.OwnerNodeId != _peerId || DataSource(head) != _identity.NodeId)
+        if (state.OwnerNodeId != peer.Id || DataSource(head) != _identity.NodeId)
             throw new InvalidOperationException("模块数据只从原来的执行节点交出。");
         if (Moved(request.Module + "\n" + request.Head))
             return new ModuleDataShipment(request.Module, request.Head, false, []);
         return ReadShipment(request.Module, request.Head);
     }
 
-    private void TakeShipment(ModuleDataRequest request)
+    private void TakeShipment(PeerSession peer, ModuleDataRequest request)
     {
         var state = _ownership.State(request.Module);
         var head = RequireHead(request.Module, request.Head, state);
-        if (state.OwnerNodeId != _peerId || DataSource(head) != _identity.NodeId)
+        if (state.OwnerNodeId != peer.Id || DataSource(head) != _identity.NodeId)
             throw new InvalidOperationException("模块数据只从原来的执行节点交出。");
-        MarkMoved(request.Module + "\n" + request.Head);
+        var key = request.Module + "\n" + request.Head;
+        if (Moved(key)) return;
+        MarkMoved(key);
         DeleteModuleData(request.Module);
     }
 
@@ -153,26 +248,33 @@ internal sealed partial class NodeRuntime
 
     private string? DataSource(OwnershipDecision head)
     {
+        if (head.Reason == "adopt")
+            return null;
         var history = _ownership.Read().Where(item => item.Module.Equals(head.Module, StringComparison.OrdinalIgnoreCase))
             .ToDictionary(item => item.Id, StringComparer.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var pending = new Queue<string>(head.Parents);
-        string? found = null;
+        var pending = new Queue<(string Id, int Distance)>(head.Parents.Select(id => (id, 1)));
+        var found = new HashSet<string>(StringComparer.Ordinal);
+        var bestDistance = int.MaxValue;
         while (pending.Count > 0)
         {
-            var id = pending.Dequeue();
+            var (id, distance) = pending.Dequeue();
+            if (distance > bestDistance) break;
             if (!seen.Add(id) || !history.TryGetValue(id, out var decision))
                 continue;
-            if (decision.OwnerNodeId != null && !string.Equals(decision.OwnerNodeId, head.OwnerNodeId, StringComparison.Ordinal))
+            if (decision.OwnerNodeId != null)
             {
-                if (found != null && !string.Equals(found, decision.OwnerNodeId, StringComparison.Ordinal))
-                    return null;
-                found = decision.OwnerNodeId;
+                found.Add(decision.OwnerNodeId);
+                bestDistance = distance;
+                continue;
             }
             foreach (var parent in decision.Parents)
-                pending.Enqueue(parent);
+                pending.Enqueue((parent, distance + 1));
         }
-        return found;
+        if (found.Count > 1)
+            throw new InvalidOperationException("模块数据有多个来源，须先确认保留哪一份。");
+        var source = found.SingleOrDefault();
+        return source == head.OwnerNodeId ? null : source;
     }
 
     private void ReplaceModuleData(ModuleDataShipment shipment)
@@ -224,7 +326,7 @@ internal sealed partial class NodeRuntime
                 if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
                     continue;
                 total += file.Length;
-                if (total > MaximumModuleDataBytes || files.Count >= 4096)
+                if (total > MaximumModuleDataBytes || files.Count >= MaximumModuleDataFiles)
                     throw new InvalidDataException("模块数据超过可随装载转移的上限。");
                 var relative = Path.GetRelativePath(root, file.FullName).Replace('\\', '/');
                 SafeRelative(relative);

@@ -125,8 +125,8 @@ internal static partial class ServiceComposer
             Development = development,
             // 与前端此前的 DataDirectory 同值：脚本相对路径基准不变。
             DataDirectory = paths.Root,
-            RegisterAutostartOnFirstRun = probe == null && Environment.GetEnvironmentVariable("HISTORYVULCAN_LAB_ROOT") == null,
-            Autostart = new WindowsRunAutostartManager(),
+            RegisterAutostartOnFirstRun = OperatingSystem.IsWindows() && probe == null && Environment.GetEnvironmentVariable("HISTORYVULCAN_LAB_ROOT") == null,
+            Autostart = OperatingSystem.IsWindows() ? new WindowsRunAutostartManager() : null,
             HostEvents = hostEvents,
             Nodes = nodes,
         };
@@ -151,6 +151,12 @@ internal static partial class ServiceComposer
 
     public static int RepairAutostart(string executablePath, Assembly identityAssembly)
     {
+        if (!OperatingSystem.IsWindows())
+        {
+            Console.Error.WriteLine("登录自启由系统服务管理。");
+            return 1;
+        }
+
         try
         {
             AppIdentity.Use(identityAssembly);
