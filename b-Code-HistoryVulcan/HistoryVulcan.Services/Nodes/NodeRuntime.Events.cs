@@ -48,8 +48,8 @@ internal sealed partial class NodeRuntime
         internal long ReceivedSequence;
         internal long EventGaps;
 
-        internal Task<JsonElement> RequestAsync(string operation, object payload, CancellationToken cancellation, TimeSpan? timeout = null)
-            => Connection?.RequestAsync(operation, payload, timeout ?? TimeSpan.FromSeconds(60), cancellation)
+        internal Task<JsonElement> RequestAsync(string operation, object payload, CancellationToken cancellation)
+            => Connection?.RequestAsync(operation, payload, TimeSpan.FromSeconds(60), cancellation)
                 ?? throw new IOException("节点未连接。");
     }
 

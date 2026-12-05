@@ -49,7 +49,7 @@ internal sealed class NodeConnection : IAsyncDisposable
         }
         catch (OperationCanceledException)
         {
-            throw new IOException("远端请求结果未知：连接断开、超时或取消；未自动重放。");
+            throw new IOException($"{operation}：远端请求结果未知：连接断开、超时或取消；未自动重放。");
         }
         finally
         {

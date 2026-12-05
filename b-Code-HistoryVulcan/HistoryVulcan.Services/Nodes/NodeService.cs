@@ -302,7 +302,7 @@ internal sealed class NodeService : IAsyncDisposable
                 {
                     var error = "节点连接或同步失败：" + ex.GetType().Name;
                     Runtime!.SetError(options.Peer.NodeId, error);
-                    _bus.Log.Warn("node", $"{options.Peer.NodeId} {error}");
+                    _bus.Log.Warn("node", $"{options.Peer.NodeId} {error}：{ex.Message}");
                     await Task.Delay(TimeSpan.FromSeconds(3), stop).ConfigureAwait(false);
                 }
             }

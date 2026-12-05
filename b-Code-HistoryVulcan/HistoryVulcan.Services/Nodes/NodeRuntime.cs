@@ -180,10 +180,10 @@ internal sealed partial class NodeRuntime : IAsyncDisposable
         if (peer.Ready && peer.ReceivedSnapshotRevision is { } remoteRevision)
         {
             var probe = new NodeSnapshotProbe(SnapshotRevision(local), remoteRevision);
-            if ((await peer.RequestAsync("snapshot.probe", probe, cancellation, TimeSpan.FromSeconds(8)).ConfigureAwait(false)).GetBoolean())
+            if ((await peer.RequestAsync("snapshot.probe", probe, cancellation).ConfigureAwait(false)).GetBoolean())
                 return;
         }
-        var snapshot = Decode<NodeSnapshot>(await peer.RequestAsync("snapshot", local, cancellation, TimeSpan.FromSeconds(15)).ConfigureAwait(false));
+        var snapshot = Decode<NodeSnapshot>(await peer.RequestAsync("snapshot", local, cancellation).ConfigureAwait(false));
         ApplySnapshot(peer, snapshot);
     }
 
