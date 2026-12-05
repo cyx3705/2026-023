@@ -291,7 +291,7 @@
             </summary>
         </member>
         <member name="M:HistoryVulcan.Core.Commands.CommandBus.FormatUsage(HistoryVulcan.Core.Commands.CommandDescriptor)">
-            <summary>用法行,如 "用法: vulcan.command.help name= pos=left/right/top/bottom/tab [target=] [ratio=]"。</summary>
+            <summary>用法行，如 "用法: vulcan.command.show name="。</summary>
         </member>
         <member name="M:HistoryVulcan.Core.Commands.CommandBus.ClaimFrontend(System.String,HistoryVulcan.Core.Modules.IFrontend)">
             <summary>
@@ -411,7 +411,7 @@
              </summary>
         </member>
         <member name="P:HistoryVulcan.Core.Commands.CommandDescriptor.Name">
-            <summary>完整指令名,小写,如 "vulcan.command.help"、"vulcan.command.help"。</summary>
+            <summary>完整指令名,小写,如 "vulcan.command.list"、"vulcan.command.show"。</summary>
         </member>
         <member name="P:HistoryVulcan.Core.Commands.CommandDescriptor.Domain">
             <summary>
@@ -429,7 +429,7 @@
             <summary>一句话说明(help 列表用)。</summary>
         </member>
         <member name="P:HistoryVulcan.Core.Commands.CommandDescriptor.Example">
-            <summary>示例行(help 详情用),如 "vulcan.command.help name=console pos=bottom ratio=0.25"。</summary>
+            <summary>示例行（指令详情用），如 "vulcan.command.show name=vulcan.command.list"。</summary>
         </member>
         <member name="P:HistoryVulcan.Core.Commands.CommandDescriptor.Parameters">
             <summary>Provides this HistoryVulcan public contract member.</summary>
@@ -558,7 +558,7 @@
         <member name="P:HistoryVulcan.Core.Commands.ParameterSpec.Position">
             <summary>
             允许按位置传入时的位置序号(0 起);null 表示只能 键=值。
-            例:help 的 command 参数 Position=0,支持 “help vulcan.command.help”。
+            例：show 的 name 参数 Position=0，支持 “vulcan.command.show vulcan.command.list”。
             </summary>
         </member>
         <member name="P:HistoryVulcan.Core.Commands.ParameterSpec.AllowedValues">

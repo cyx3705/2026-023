@@ -1208,10 +1208,13 @@
             <summary>A symmetric request channel over an authenticated stream. Requests are never replayed.</summary>
         </member>
         <member name="T:HistoryVulcan.Services.Nodes.NodeRuntime">
-            <summary>Two-node catalog and command routing. Only the local bus can execute a module handler.</summary>
+            <summary>Shared node catalog and command routing. Each authenticated peer has its own session.</summary>
         </member>
         <member name="T:HistoryVulcan.Services.Nodes.NodeService">
-            <summary>Owns a single authenticated two-node session. Offline compositions never start networking.</summary>
+            <summary>Owns independently reconnecting, mutually authenticated node links.</summary>
+        </member>
+        <member name="T:HistoryVulcan.Services.Nodes.NodeSsh">
+            <summary>Uses the current user's OpenSSH trust and a fixed remote Vulcan CLI entry point.</summary>
         </member>
         <member name="T:HistoryVulcan.Services.Nodes.NodeStateFile">
             <summary>Atomic local state shared by the service and offline CLI. Invalid state is never reset silently.</summary>
