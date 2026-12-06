@@ -109,7 +109,24 @@ public sealed class RuntimeModulePackageTests
             Environment.SetEnvironmentVariable(ContextFixtureModuleInfo.VersionVariable, "v2.0.0");
             var upgraded = host.InstallPackage(second);
             Assert.True(upgraded.Success, upgraded.Message);
+            var current = Assert.Single(host.Modules);
+            Assert.Equal("v2.0.0", current.Version);
+
+            // A peer may have scheduled recovery before it saw the new instance.
+            var staleRecovery = host.InstallPackage(first, recoverOnly: true);
+            Assert.False(staleRecovery.Success);
+            Assert.Equal(current.InstanceId, Assert.Single(host.Modules).InstanceId);
+            Assert.Equal(ModuleNupkg.Hash(second), ModuleNupkg.Hash(Path.Combine(runtime, "contextfixture.nupkg")));
+
+            Assert.True(host.Unload("contextfixture").Success);
+            Assert.Empty(host.Modules);
+            Assert.False(host.InstallPackage(first, recoverOnly: true).Success);
+            Assert.True(host.InstallPackage(second, recoverOnly: true).Success);
             Assert.Equal("v2.0.0", Assert.Single(host.Modules).Version);
+
+            Environment.SetEnvironmentVariable(ContextFixtureModuleInfo.VersionVariable, "v1.0.0");
+            Assert.True(host.InstallPackage(first).Success);
+            Assert.Equal("v1.0.0", Assert.Single(host.Modules).Version);
 
             var removed = host.Uninstall("contextfixture");
             Assert.True(removed.Success, removed.Message);

@@ -34,7 +34,7 @@
       "OneHistory.HistoryVulcan.Services": {
         "type": "Project",
         "dependencies": {
-          "OneHistory.HistoryVulcan.Core": "[8.0.3, )"
+          "OneHistory.HistoryVulcan.Core": "[8.0.8, )"
         }
       }
     },

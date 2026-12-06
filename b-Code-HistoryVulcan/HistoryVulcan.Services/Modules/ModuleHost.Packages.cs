@@ -7,7 +7,7 @@ internal sealed partial class ModuleHost
     /// <summary>
     /// Validates and atomically installs a manifest package into the fixed runtime module directory.
     /// </summary>
-    internal CommandResult InstallPackage(string path)
+    internal CommandResult InstallPackage(string path, bool recoverOnly = false)
     {
         if (!TryGetRuntimeRoot(out var runtimeRoot, out var rootError))
             return CommandResult.Fail(rootError);
@@ -44,6 +44,14 @@ internal sealed partial class ModuleHost
             {
                 return CommandResult.Fail(
                     $"{package.Name} 已位于非规范路径 {existing[0]}，拒绝隐式覆盖。");
+            }
+
+            // Recheck on the owner under the same lock used by an explicit installation.
+            if (recoverOnly && (_current.Modules.Any(module =>
+                    module.Attached && module.ModuleName.Equals(package.Name, StringComparison.OrdinalIgnoreCase))
+                || (File.Exists(target) && !RuntimeModulePackageStore.ChecksumsEqual(source, target))))
+            {
+                return CommandResult.Fail("自动补装不会替换归属节点已有的运行实例或模块包。");
             }
 
             if (File.Exists(target)

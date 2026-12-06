@@ -155,7 +155,7 @@ internal sealed partial class NodeRuntime
             return;
         var artifact = await ArtifactForAsync(module, cancellation).ConfigureAwait(false);
         if (artifact != null)
-            InstallLocal(artifact, head);
+            InstallLocal(artifact, head, recoverOnly: true);
     }
 
     private async Task EnsurePeerInstalledAsync(PeerSession peer, string module, string head, CancellationToken cancellation)
@@ -163,7 +163,8 @@ internal sealed partial class NodeRuntime
         var artifact = await ArtifactForAsync(module, cancellation).ConfigureAwait(false);
         if (artifact == null)
             return;
-        var noted = await InstallOnPeerAsync(peer, module, artifact, head, cancellation).ConfigureAwait(false);
+        var noted = await InstallOnPeerAsync(peer, module, artifact, head, cancellation, recoverOnly: true)
+            .ConfigureAwait(false);
         if (noted.Contains("未能", StringComparison.Ordinal) || noted.Contains("失败", StringComparison.Ordinal))
             throw new IOException(noted);
     }

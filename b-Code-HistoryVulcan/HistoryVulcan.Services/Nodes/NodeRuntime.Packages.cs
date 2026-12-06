@@ -4,7 +4,7 @@ using HistoryVulcan.Services.Modules;
 namespace HistoryVulcan.Services.Nodes;
 
 internal sealed record PackageTransferStart(PackageArtifact Artifact);
-internal sealed record NodeInstallCall(string CallId, PackageArtifact Artifact, string OwnershipHead);
+internal sealed record NodeInstallCall(string CallId, PackageArtifact Artifact, string OwnershipHead, bool RecoverOnly = false);
 internal sealed record PackageDelivery(
     PackageArtifact Artifact, string Target, string[] PendingSync, bool Cached, bool Preloaded,
     NodeInstallation? Installation, string? Error)
@@ -105,7 +105,8 @@ internal sealed partial class NodeRuntime
         finally { _delivery.Release(); }
     }
 
-    private NodeInstallation InstallLocal(PackageArtifact artifact, string ownershipHead, bool requireData = false)
+    private NodeInstallation InstallLocal(PackageArtifact artifact, string ownershipHead,
+        bool requireData = false, bool recoverOnly = false)
     {
         var state = _ownership.State(artifact.Module);
         var cached = _cache.Inspect(artifact.Hash);
@@ -127,7 +128,7 @@ internal sealed partial class NodeRuntime
         if (current is { Attached: true } && current.PackageHash == artifact.Hash)
             return new NodeInstallation(artifact.Module, artifact.Version, artifact.Hash, _identity.NodeId,
                 current.InstanceId, true, true, current.CommandCount, null);
-        var result = _modules.InstallPackage(_cache.PathFor(artifact.Hash));
+        var result = _modules.InstallPackage(_cache.PathFor(artifact.Hash), recoverOnly);
         var module = _modules.Modules.FirstOrDefault(item => item.ModuleName.Equals(artifact.Module, StringComparison.OrdinalIgnoreCase));
         var attached = result.Success && module is { Attached: true } && module.Version == artifact.Version
             && module.PackageHash == artifact.Hash && module.InstanceId.Length > 0;
@@ -180,13 +181,17 @@ internal sealed partial class NodeRuntime
             case "package.complete":
                 return await CompleteTransferAsync(peer, payload.GetString(), cancellation).ConfigureAwait(false);
             case "package.install":
+            case "package.recover":
                 {
                     var call = Decode<NodeInstallCall>(payload);
+                    if (call.RecoverOnly != (operation == "package.recover"))
+                        throw new InvalidOperationException("跨节点安装请求模式不匹配。");
                     var approved = await peer.RequestAsync("approve.install", call, cancellation).ConfigureAwait(false);
                     if (!approved.GetBoolean())
                         throw new InvalidOperationException("跨节点安装未获批准。");
                     using var remoteInstall = new HistoryVulcan.Core.Commands.NodeExecutionScope(_ => false);
-                    return Encode(InstallLocal(call.Artifact, call.OwnershipHead, requireData: peer.SharedChunkTransfers));
+                    return Encode(InstallLocal(call.Artifact, call.OwnershipHead,
+                        requireData: peer.SharedChunkTransfers, recoverOnly: call.RecoverOnly));
                 }
             default:
                 throw new InvalidOperationException("不支持的节点操作。");
@@ -306,17 +311,20 @@ internal sealed partial class NodeRuntime
         return $"{module} {delivered.Artifact.Version} 已装到所选设备。";
     }
 
-    private async Task<string> InstallOnPeerAsync(PeerSession peer, string module, PackageArtifact artifact, string ownershipHead, CancellationToken cancellation)
+    private async Task<string> InstallOnPeerAsync(PeerSession peer, string module, PackageArtifact artifact, string ownershipHead, CancellationToken cancellation,
+        bool recoverOnly = false)
     {
         try
         {
             await PushPackageAsync(peer, artifact, cancellation).ConfigureAwait(false);
             var id = Guid.NewGuid().ToString("N");
-            var call = new NodeInstallCall(id, artifact, ownershipHead);
+            var call = new NodeInstallCall(id, artifact, ownershipHead, recoverOnly);
             peer.InstallApprovals[id] = call;
             try
             {
-                var installation = Decode<NodeInstallation>(await peer.RequestAsync("package.install", call, cancellation).ConfigureAwait(false));
+                // A legacy receiver must reject recovery rather than treat it as an explicit install.
+                var operation = recoverOnly ? "package.recover" : "package.install";
+                var installation = Decode<NodeInstallation>(await peer.RequestAsync(operation, call, cancellation).ConfigureAwait(false));
                 return DescribeInstall("对端 " + module, installation);
             }
             finally
