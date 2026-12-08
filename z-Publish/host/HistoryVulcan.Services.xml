@@ -813,7 +813,7 @@
         <member name="M:HistoryVulcan.Services.Modules.ModuleHost.ModuleLoadContext.TryLoadFromPackage(System.Reflection.AssemblyName,System.Reflection.Assembly@)">
             <summary>只从本包装载。找不到就返回 false，绝不回落到 Default。</summary>
         </member>
-        <member name="M:HistoryVulcan.Services.Modules.ModuleHost.InstallPackage(System.String)">
+        <member name="M:HistoryVulcan.Services.Modules.ModuleHost.InstallPackage(System.String,System.Boolean)">
             <summary>
             Validates and atomically installs a manifest package into the fixed runtime module directory.
             </summary>

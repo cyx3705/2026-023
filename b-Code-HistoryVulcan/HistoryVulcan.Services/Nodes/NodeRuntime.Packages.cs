@@ -118,7 +118,9 @@ internal sealed partial class NodeRuntime
         if (requireData && !Moved(artifact.Module + "\n" + ownershipHead))
         {
             var head = RequireHead(artifact.Module, ownershipHead, state);
-            if (head.Reason == "migrate" && DataSource(head) != null)
+            // 仅当数据来源节点当前在线并启用分块续传时等待同步；离线来源不阻断在线节点继续交付，重连后再补同步。
+            if (head.Reason == "migrate" && DataSource(head) is { } source
+                && FindPeer(source) is { Connected: true, SharedChunkTransfers: true })
                 return new NodeInstallation(artifact.Module, artifact.Version, artifact.Hash, _identity.NodeId,
                     "", false, false, 0, "模块数据尚未传完，待同步完成后装载。");
         }

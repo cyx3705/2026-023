@@ -9,7 +9,7 @@
 
 对话根在本仓时，只维护 HistoryVulcan 自己。用户要开发、排查或修改其它编号模块时，走[模块开发手册](b-Office/模块开发手册.md)：开 F 盘工作区。禁止留在本仓按绝对路径改 `HistoryClio\<模块主树>`。流程细节只在手册里，这里只留硬边界。
 
-1. 先读本仓 `b-Office/模块开发手册.md`。别的模块的指令怎么调用，先 `diana.docs.catalog`，再 `diana.docs.read domain=<域>`（读注册自描述，6.1.0 起没有消费文档）。只有 **Diana MCP 工具未暴露或调用失败**时，才记录原因后降级用 MCP 的 `vulcan.command.list` / `vulcan.command.show`；禁止打开邻接项目 current/worktree。只读看界面先 `diana.view.windows`，再 `diana.view.capture`。
+1. 先读本仓 `b-Office/模块开发手册.md`。只有确实涉及外部指令开发或排查时，才按需列目录（`vulcan.command.list domain=<域>`）或按点名查详情（`diana.docs.read command=<完整指令1,指令2>`；不支持按域全量说明工具与按 `domain=` 全域展开，6.1.0 起没有消费文档）。只有 **Diana MCP 工具未暴露或调用失败**时，才记录原因后降级用 MCP 的 `vulcan.command.list` / `vulcan.command.show`；禁止在启动阶段拉取无关模块说明或打开邻接项目 current/worktree。只读看界面先 `diana.view.windows`，再 `diana.view.capture`。
 2. 开发管线只给模块、禁止 MCP：同目录 `HistoryVulcan.Cli.exe --cli vulcan.dev.start|submit|finish`。宿主禁止走这三条。
 3. **禁止对话根还在正在 `finish` 的那条 `F:\ai工作区` 工作区时调用 finish。** grok 先迁到该模块 Clio 主树 `main`，等成功回执，再跑手册 A–D。其他 AI 不迁根。finish 会删工作区；未迁走就 finish，这一轮对话作废，不要再迁根补救。
 4. grok 按手册四步进出工作区。目录已经没了就不要再迁根。
@@ -37,9 +37,7 @@
    `b-Office/文档中心.md`，涉及模块接入契约时读取 `b-Office/模块开发手册.md`。
 4. 只进入 manifest 声明的活动目录。`z-Publish/`、`bin/`、`obj/`
    和 `artifacts/` 默认不进入源码维护上下文。
-5. 跨项目接口：先执行 `diana.docs.catalog`，把完整输出留在本对话中，再按域或指令调用
-   `diana.docs.read`。只有 **Diana MCP 工具未暴露或调用失败**时，才能记录具体原因后
-   降级用 MCP 的 `vulcan.command.list` / `vulcan.command.show`；不要打开邻接项目仓库的
+5. 不在启动阶段跨项目拉取其他模块说明书；只有接口联调或排障确实需要查具体外部指令时，才按需用 `diana.map.find`、`diana.docs.read command=<完整指令1,指令2>`（最多 8 条）或 `vulcan.command.list` / `vulcan.command.show`（Diana MCP 工具未暴露或调用失败时，记录具体原因后降级到 `vulcan.command.*`）。不要打开邻接项目仓库的
    `b-Office/current` 或 worktree，也不要依赖手写文件表。
 6. **其它模块的开发/排查**：停在本条，改走上文「模块开发必须走手册」；不要对本仓「只进入活动目录」
    做例外、去扫邻接 Clio 主树。

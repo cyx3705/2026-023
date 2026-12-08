@@ -31,8 +31,10 @@ public sealed class ReleasePipelineTests
         // 6.1.0（DEC-072）：说明书来自指令自描述，Diana 不可用时降级到宿主指令目录，不再有 z-Publish/docs。
         foreach (var contract in new[] { agents, manual })
         {
-            Assert.Contains("diana.docs.catalog", contract, StringComparison.Ordinal);
+            Assert.DoesNotContain("diana.docs.catalog", contract, StringComparison.Ordinal);
+            Assert.Contains("diana.docs.read", contract, StringComparison.Ordinal);
             Assert.Contains("Diana MCP 工具未暴露或调用失败", contract, StringComparison.Ordinal);
+            Assert.Contains("vulcan.command.list", contract, StringComparison.Ordinal);
             Assert.Contains("vulcan.command.show", contract, StringComparison.Ordinal);
             Assert.DoesNotContain("z-Publish/docs", contract, StringComparison.Ordinal);
             Assert.Contains("diana.view.windows", contract, StringComparison.Ordinal);

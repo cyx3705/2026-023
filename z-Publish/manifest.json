@@ -1,33 +1,33 @@
 {
   "schemaVersion": 1,
   "product": "HistoryVulcan",
-  "version": "8.0.7",
+  "version": "8.0.8",
   "channel": "current-host",
   "runtime": "win-x64-framework-dependent",
   "executable": "host/HistoryVulcan.exe",
   "selfContained": false,
-  "sourceCommit": "616d7d7fb4a06113cf3e903ebd3ff28e64341b0d",
+  "sourceCommit": "6f45182bf6c1a766931b6c689dc9a5f8bd0fb225",
   "sourceDirty": true,
   "files": [
     {
       "file": "host/HistoryVulcan.Cli.deps.json",
       "bytes": 3112,
-      "sha256": "7A83C6B8CA3C6DE78A3EDE27D7A6CBBA2A5D5478A21FD45BD5A922DD841B7DEC"
+      "sha256": "45B48D0CE2C0E4FEF5373C8E2514F2B40204BB441ED3A60F8EB2034D23B47E5B"
     },
     {
       "file": "host/HistoryVulcan.Cli.dll",
       "bytes": 4608,
-      "sha256": "3AE4522E231F84795B85D53475F598370ED53A79E0CFE297D2FB8B03EC63112F"
+      "sha256": "35B2CD6217DFE2702A806ED78C3E3CFA893D106A509711C49A18593611CC97B2"
     },
     {
       "file": "host/HistoryVulcan.Cli.exe",
       "bytes": 151552,
-      "sha256": "8D4DEC469AA0F9BFEB2EEF2D58792B7F5F0310F30707B510A59975313EF00DD8"
+      "sha256": "C57102B7FA7ECDCAFDDDD42718A070110A2A1AF367F99407C5B54CEE5BADD418"
     },
     {
       "file": "host/HistoryVulcan.Cli.pdb",
-      "bytes": 12012,
-      "sha256": "9A95AE6393B1C9F47EE52CDDEEBBC96CB8A18E03278790361C77F0B10A0C185B"
+      "bytes": 11884,
+      "sha256": "ECC258C3A1F9FCE2A5936F6350E0AE479668AB8EA0CA80569AF30E2F83760C2A"
     },
     {
       "file": "host/HistoryVulcan.Cli.runtimeconfig.json",
@@ -37,12 +37,12 @@
     {
       "file": "host/HistoryVulcan.Core.dll",
       "bytes": 79872,
-      "sha256": "25486CAFEEA9714C8F66176FEE68267CCE72B34D5AC5623841128ADC4C21FE8C"
+      "sha256": "BA8330FD18A7CB8FAECDF99C9927F96647DF4D76CB743DFD8B354A1BA0F1CC63"
     },
     {
       "file": "host/HistoryVulcan.Core.pdb",
-      "bytes": 34360,
-      "sha256": "097F55DCD8CDE13AC8507ED5119B5EFB44329C6502ABCDEA4FA412D29F343418"
+      "bytes": 34112,
+      "sha256": "2284D6A2B3A394B402CF25B59DB3A0E2E658837AAAEAD4CCD57E044379BCF533"
     },
     {
       "file": "host/HistoryVulcan.Core.xml",
@@ -52,22 +52,22 @@
     {
       "file": "host/HistoryVulcan.deps.json",
       "bytes": 3210,
-      "sha256": "1163AD5E912B70E6D5DEF249B978435B3E49B99028A285526F7561317D21A074"
+      "sha256": "17F573FE5A2FC80A40F3E4B2DC64AB34BB8A8348095A374A9C149D2827876D2C"
     },
     {
       "file": "host/HistoryVulcan.dll",
       "bytes": 128000,
-      "sha256": "0D63DE97426824D3911E7415A8DB2304979B4FB13F4EF653E554308DDFFE8B71"
+      "sha256": "F84177B5D37D16174674B7FAFFED6E5187EA54580DA1C04EF1C5B0C925F30292"
     },
     {
       "file": "host/HistoryVulcan.exe",
       "bytes": 274944,
-      "sha256": "90C4550A5F7705E90CBB354A80C31A28CBBCAB1C148ECFE78051170E6A82EBB1"
+      "sha256": "0DE9DDC59FFAD0582A75735776901D11AD09D6C876E07BCA0B2D8397EC77088B"
     },
     {
       "file": "host/HistoryVulcan.pdb",
-      "bytes": 12040,
-      "sha256": "077D291C7390B69A99878233CBB48B2FDEEF02E914DB40BBF750651256CDBD04"
+      "bytes": 11908,
+      "sha256": "25366227ECCC71D13979178F160C4FAC48430787A27CC4A3A13E0EA1C6DB953F"
     },
     {
       "file": "host/HistoryVulcan.runtimeconfig.json",
@@ -77,27 +77,27 @@
     {
       "file": "host/HistoryVulcan.ServiceHost.dll",
       "bytes": 110592,
-      "sha256": "9BCC64F8722FCEA31BF7A1F2E85BE1617B2E14025BB3C245A1A7532FB7FF3DB1"
+      "sha256": "10B2820F409835FD7124D1478A6AA9BAB03776F0CFA9F065B923ADD31AB8E11B"
     },
     {
       "file": "host/HistoryVulcan.ServiceHost.pdb",
-      "bytes": 29912,
-      "sha256": "2C1E51741FA72ECCDB947DDFD68B002BAE6958C3A73562C61B1CBC3EE334EACF"
+      "bytes": 29712,
+      "sha256": "27DE25F7800753C724F2A940EABE0821AB0C4223F2E5535EF6408E8567A11636"
     },
     {
       "file": "host/HistoryVulcan.Services.dll",
-      "bytes": 570880,
-      "sha256": "7A8C6AFFCA88B92CEFAC0D94F2EA495087193C6F090A1CC1D703919B42905E79"
+      "bytes": 571392,
+      "sha256": "45F4D6CE980718445A288DB3B3F2ED10292119B17FAA18AFC78AE487988FFB14"
     },
     {
       "file": "host/HistoryVulcan.Services.pdb",
-      "bytes": 126684,
-      "sha256": "FD8DB045FDD778B6EEFC58C210273C909E14892BC6B4B552F6EB1B9C2F01E5C0"
+      "bytes": 126356,
+      "sha256": "C1F490B369D3F9F68CECB8824D59BFC757D9F93984302A1444F8A94966A0E4D1"
     },
     {
       "file": "host/HistoryVulcan.Services.xml",
-      "bytes": 91501,
-      "sha256": "9453B6E041F9D1686B4480B7E156D015ABB35B0BCCC06403D37C7559F2F50A8E"
+      "bytes": 91516,
+      "sha256": "DF9467F50AE9268CA2059201373F5017A54A33B3525CC4374AF2F0F716CD398E"
     }
   ]
 }

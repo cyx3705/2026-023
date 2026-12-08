@@ -827,6 +827,33 @@ public sealed class NodeRuntimeTests
     }
 
     [Fact]
+    public async Task OfflineDataSourceDoesNotBlockOnlineDeliveryWhenAnotherPeerIsConnected()
+    {
+        using var temp = new TemporaryDirectory();
+        await using var first = await Pair.Create(temp.Path);
+        var onlineId = new NodeIdentity(Guid.NewGuid().ToString("N"), first.A.LogicalHostId);
+        await using var second = await Pair.Connect(first.A, onlineId);
+        await using var a = new TestNode(Path.Combine(temp.Path, "a"), first.A, first.B);
+        await using var onlinePeer = new TestNode(Path.Combine(temp.Path, "online"), onlineId, first.A);
+        a.Runtime.AddPeer(onlineId.NodeId, "在线节点");
+        await using var cloud = a.Runtime.Attach(onlineId.NodeId, second.LeftStream);
+        onlinePeer.Runtime.Attach(second.RightStream);
+        await a.Runtime.SynchronizeAsync();
+        Assert.True(a.Runtime.Devices().Single(device => device.Id == onlineId.NodeId).Connected);
+        Assert.False(a.Runtime.Devices().Single(device => device.Id == first.B.NodeId).Connected);
+
+        var assigned = a.Runtime.Ownership.Decide("contextfixture", first.A.NodeId, first.A.NodeId, [], "assign");
+        var movedOut = a.Runtime.Ownership.Decide("contextfixture", first.B.NodeId, first.A.NodeId, [assigned.Id], "migrate");
+        a.Runtime.Ownership.Decide("contextfixture", first.A.NodeId, first.A.NodeId, [movedOut.Id], "migrate");
+
+        var package = RuntimeModulePackageTests.CreatePackage(temp.Path, "candidate", "contextfixture", "v1.0.0");
+        var delivered = await a.Runtime.DeliverAsync(package, "local", _ => true);
+        Assert.True(delivered.Success, delivered.Error);
+        Assert.Contains(first.B.NodeId, delivered.PendingSync);
+        Assert.True(Assert.Single(a.Modules.Modules).Attached);
+    }
+
+    [Fact]
     public async Task AuthenticatedContextSurvivesUiDispatchAndCannotBecomeLocalApproval()
     {
         var bus = new CommandBus(new CommandRegistry(), new NullLog());

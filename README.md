@@ -33,7 +33,7 @@ HistoryVulcan 是 OneHistory 的模块宿主：负责模块发现、校验、装
 | `dev` | `start` / `submit` / `finish` | 模块开发管线（只走 Console CLI） |
 | `release` | `cycle` | 宿主自身的发布 |
 
-接入契约、模块包格式与 CLI 通道见 [模块开发手册](./b-Office/模块开发手册.md)；指令怎么调用看注册自描述（`diana.docs.catalog` / `diana.docs.read`）。
+接入契约、模块包格式与 CLI 通道见 [模块开发手册](./b-Office/模块开发手册.md)；指令怎么调用按需查注册自描述（`vulcan.command.list` / `diana.docs.read command=<指令>`）。
 
 ## 入口
 
