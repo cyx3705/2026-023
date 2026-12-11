@@ -9,6 +9,8 @@ namespace HistoryVulcan.ServiceHost;
 /// <summary>GUI 与 Console 入口共用的参数分派器。</summary>
 internal static class HostEntryPoint
 {
+    private const uint SemNoGpFaultErrorBox = 0x0002;
+
     public static int Run(string[] args, Assembly identityAssembly)
     {
         EnsureUtf8Console();
@@ -60,11 +62,45 @@ internal static class HostEntryPoint
                 }
                 return 2;
             default:
-                var servicePath = RequireExecutablePath();
-                return ServiceHost.Run(
-                    ServiceComposer.Build(servicePath, identityAssembly),
-                    servicePath,
-                    [HostArgumentParser.LegacyServiceSwitch]);
+                return RunService(identityAssembly);
+        }
+    }
+
+    private static int RunService(Assembly identityAssembly)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // 父进程可能禁止 WER，连同 LocalDumps 一起跳过。保留其余错误模式位。
+            var errorMode = GetErrorMode();
+            if ((errorMode & SemNoGpFaultErrorBox) != 0)
+                SetErrorMode(errorMode & ~SemNoGpFaultErrorBox);
+        }
+
+        var identity = HistoryVulcan.Core.AppIdentity.From(identityAssembly);
+        var processLog = new HostProcessLog(identity.Name, identity.Version);
+        var domain = AppDomain.CurrentDomain;
+        UnhandledExceptionEventHandler unhandled = (_, args) => processLog.Write(
+            "unhandled_exception", exception: args.ExceptionObject, terminating: args.IsTerminating);
+        EventHandler processExit = (_, _) => processLog.Write("process_exit", exitCode: Environment.ExitCode);
+
+        domain.UnhandledException += unhandled;
+        domain.ProcessExit += processExit;
+        processLog.Write("start");
+        try
+        {
+            var servicePath = RequireExecutablePath();
+            var exitCode = ServiceHost.Run(
+                ServiceComposer.Build(servicePath, identityAssembly),
+                servicePath,
+                [HostArgumentParser.LegacyServiceSwitch],
+                processLog);
+            processLog.Write("exit", exitCode: exitCode);
+            return exitCode;
+        }
+        finally
+        {
+            domain.UnhandledException -= unhandled;
+            domain.ProcessExit -= processExit;
         }
     }
 
@@ -121,6 +157,12 @@ internal static class HostEntryPoint
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetConsoleWindow();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetErrorMode();
+
+    [DllImport("kernel32.dll")]
+    private static extern uint SetErrorMode(uint mode);
 
     private static void WriteJsonEnvelope(bool success, int exitCode, string target, IReadOnlyList<string> diagnostics)
         => Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(

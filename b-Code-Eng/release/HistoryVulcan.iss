@@ -55,6 +55,11 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[Registry]
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#MyAppExeName}"; ValueType: expandsz; ValueName: "DumpFolder"; ValueData: "%LOCALAPPDATA%\CrashDumps"; Flags: createvalueifdoesntexist
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#MyAppExeName}"; ValueType: dword; ValueName: "DumpCount"; ValueData: "5"; Flags: createvalueifdoesntexist
+Root: HKLM; Subkey: "SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\{#MyAppExeName}"; ValueType: dword; ValueName: "DumpType"; ValueData: "1"; Flags: createvalueifdoesntexist
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\host\{#MyAppExeName}"; WorkingDir: "{app}\host"
 Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"

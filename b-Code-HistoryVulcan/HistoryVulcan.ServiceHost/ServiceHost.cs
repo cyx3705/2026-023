@@ -15,8 +15,9 @@ internal static class ServiceHost
 
     public static int Run(
         ServiceComposition composition,
-        string? executablePath = null,
-        IReadOnlyList<string>? serviceArguments = null)
+        string? executablePath,
+        IReadOnlyList<string>? serviceArguments,
+        HostProcessLog processLog)
     {
         ArgumentNullException.ThrowIfNull(composition);
         var mutexName = $"{Sanitize(composition.ServiceName)}.{RuntimePipeProtocol.IsolationKey}.ServiceHost";
@@ -24,7 +25,10 @@ internal static class ServiceHost
             mutexName = @"Local\" + mutexName;
         using var mutex = new Mutex(initiallyOwned: false, mutexName);
         if (!WaitForSingleInstance(mutex, RestartMutexWait))
+        {
+            processLog.Write("start_rejected", reason: "another_instance");
             return 2;
+        }
 
         using var loop = new ServiceRunLoop();
         SynchronizationContext.SetSynchronizationContext(new ServiceRunLoopSynchronizationContext(loop));
@@ -41,12 +45,18 @@ internal static class ServiceHost
         InstallDefaultConfirmation(composition);
         // 服务指令已在 Build 时注册（4.5.0），这里只把「停机」这件唯一做不到的事接上。
         // 排到循环上再关：命令处理器跑在线程池上，同步关停会让循环在响应写回之前就排空退出。
-        composition.RequestStop = () => loop.Post(() => loop.Shutdown());
+        void RequestStop(string reason) => loop.Post(() =>
+        {
+            processLog.Write("shutdown", reason: reason);
+            loop.Shutdown();
+        });
+
+        composition.RequestStop = () => RequestStop("command");
         using var terminateSignal = OperatingSystem.IsLinux()
             ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
             {
                 context.Cancel = true;
-                composition.RequestStop();
+                RequestStop("SIGTERM");
             })
             : null;
 
